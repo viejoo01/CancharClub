@@ -52,6 +52,22 @@ export function calculateSaaSMultiplier(courtsCount: number): number {
   return getPlanMultiplier(courtsCount)
 }
 
+function getArgentinaYmd(date: Date = new Date()): { year: number; month: number; day: number } {
+  const safeDate = isNaN(date.getTime()) ? new Date() : date
+  const iso = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Argentina/Buenos_Aires',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(safeDate)
+  const [yStr, mStr, dStr] = iso.split('-')
+  return {
+    year: Number(yStr),
+    month: Number(mStr),
+    day: Number(dStr),
+  }
+}
+
 /**
  * Calcula la fecha del próximo vencimiento mensual en formato DD/MM/AAAA.
  * Es 100% dinámico con respecto al día exacto en que se registró el club:
@@ -70,43 +86,48 @@ export function computeNextDueDate(
     ? new Date(trialEndsAt) 
     : new Date(regDate.getTime() + 15 * 24 * 60 * 60 * 1000)
 
+  const trialYmd = getArgentinaYmd(trialEnd)
+
   // Si aún está dentro de los días de prueba gratis, el próximo vencimiento es exactamente el fin del trial
   if (now < trialEnd) {
-    const dd = String(trialEnd.getDate()).padStart(2, '0')
-    const mm = String(trialEnd.getMonth() + 1).padStart(2, '0')
-    const yyyy = trialEnd.getFullYear()
-    return `${dd}/${mm}/${yyyy}`
+    const dd = String(trialYmd.day).padStart(2, '0')
+    const mm = String(trialYmd.month).padStart(2, '0')
+    return `${dd}/${mm}/${trialYmd.year}`
   }
 
-  // Helper para construir fecha asegurando días válidos (ej. febrero o meses de 30 días)
-  const getClampedDate = (year: number, month: number, day: number) => {
-    const maxDays = new Date(year, month + 1, 0).getDate()
+  // Helper para construir fecha en fin de día Argentina (23:59:59.999-03:00 = +02:59:59.999 UTC del día siguiente)
+  const getClampedEndOfArDay = (year: number, monthIdx: number, day: number) => {
+    const maxDays = new Date(Date.UTC(year, monthIdx + 1, 0)).getUTCDate()
     const validDay = Math.min(day, maxDays)
-    return new Date(year, month, validDay, 23, 59, 59, 999)
+    return {
+      date: new Date(Date.UTC(year, monthIdx, validDay, 23, 59, 59, 999) + 3 * 60 * 60 * 1000),
+      year,
+      month: monthIdx + 1,
+      day: validDay,
+    }
   }
 
-  const targetDay = trialEnd.getDate()
-  let year = now.getFullYear()
-  let month = now.getMonth()
+  const nowYmd = getArgentinaYmd(now)
+  const targetDay = trialYmd.day
+  let year = nowYmd.year
+  let monthIdx = nowYmd.month - 1
 
   // Candidato para el mes en curso
-  let candidate = getClampedDate(year, month, targetDay)
+  let candidate = getClampedEndOfArDay(year, monthIdx, targetDay)
 
-  if (candidate <= now) {
-    month += 1
-    if (month > 11) {
-      month = 0
+  if (candidate.date <= now) {
+    monthIdx += 1
+    if (monthIdx > 11) {
+      monthIdx = 0
       year += 1
     }
-    candidate = getClampedDate(year, month, targetDay)
+    candidate = getClampedEndOfArDay(year, monthIdx, targetDay)
   }
 
   // Formatear en DD/MM/AAAA requerido
-  const dd = String(candidate.getDate()).padStart(2, '0')
-  const mm = String(candidate.getMonth() + 1).padStart(2, '0')
-  const yyyy = candidate.getFullYear()
-
-  return `${dd}/${mm}/${yyyy}`
+  const dd = String(candidate.day).padStart(2, '0')
+  const mm = String(candidate.month).padStart(2, '0')
+  return `${dd}/${mm}/${candidate.year}`
 }
 
 /**
@@ -193,8 +214,8 @@ export function calculateClubSaaSFee(
 export function calculateDaysUntilDueDate(dueDateStr?: string | null): number {
   if (!dueDateStr) return 999
 
-  const now = new Date()
-  const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const nowYmd = getArgentinaYmd()
+  const todayMidnightUtc = Date.UTC(nowYmd.year, nowYmd.month - 1, nowYmd.day)
 
   // Formato DD/MM/AAAA
   if (dueDateStr.includes('/')) {
@@ -203,16 +224,30 @@ export function calculateDaysUntilDueDate(dueDateStr?: string | null): number {
       const day = parseInt(parts[0], 10)
       const month = parseInt(parts[1], 10) - 1
       const year = parseInt(parts[2], 10)
-      const targetMidnight = new Date(year, month, day).getTime()
-      return Math.round((targetMidnight - todayMidnight) / (1000 * 60 * 60 * 24))
+      if (!isNaN(day) && !isNaN(month) && !isNaN(year)) {
+        const targetMidnightUtc = Date.UTC(year, month, day)
+        return Math.round((targetMidnightUtc - todayMidnightUtc) / 86_400_000)
+      }
     }
   }
 
   // Formato ISO YYYY-MM-DD
+  if (/^\d{4}-\d{2}-\d{2}/.test(dueDateStr)) {
+    const [yStr, mStr, dStr] = dueDateStr.split('T')[0].split('-')
+    const y = parseInt(yStr, 10)
+    const m = parseInt(mStr, 10) - 1
+    const d = parseInt(dStr, 10)
+    if (!isNaN(y) && !isNaN(m) && !isNaN(d)) {
+      const targetMidnightUtc = Date.UTC(y, m, d)
+      return Math.round((targetMidnightUtc - todayMidnightUtc) / 86_400_000)
+    }
+  }
+
   const parsed = new Date(dueDateStr)
   if (!isNaN(parsed.getTime())) {
-    const targetMidnight = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate()).getTime()
-    return Math.round((targetMidnight - todayMidnight) / (1000 * 60 * 60 * 24))
+    const targetYmd = getArgentinaYmd(parsed)
+    const targetMidnightUtc = Date.UTC(targetYmd.year, targetYmd.month - 1, targetYmd.day)
+    return Math.round((targetMidnightUtc - todayMidnightUtc) / 86_400_000)
   }
 
   return 999
@@ -254,13 +289,11 @@ export function calculateReactivationFee(
   options?: ReactivationFeeOptions
 ): ReactivationFeeDetails {
   const safeBase = Math.max(0, baseAmount)
-  const payYear = paymentDate.getFullYear()
-  const payMonth = paymentDate.getMonth()
-  const payDay = paymentDate.getDate()
-  const paymentMidnight = new Date(payYear, payMonth, payDay).getTime()
+  const payYmd = getArgentinaYmd(paymentDate)
+  const paymentMidnightUtc = Date.UTC(payYmd.year, payYmd.month - 1, payYmd.day)
 
-  let dueMidnight = paymentMidnight
-  let formattedDueDate = `${String(payDay).padStart(2, '0')}/${String(payMonth + 1).padStart(2, '0')}/${payYear}`
+  let dueMidnightUtc = paymentMidnightUtc
+  let formattedDueDate = `${String(payYmd.day).padStart(2, '0')}/${String(payYmd.month).padStart(2, '0')}/${payYmd.year}`
 
   if (dueDateStr) {
     if (dueDateStr.includes('/')) {
@@ -270,7 +303,7 @@ export function calculateReactivationFee(
         const m = parseInt(parts[1], 10) - 1
         const y = parseInt(parts[2], 10)
         if (!isNaN(d) && !isNaN(m) && !isNaN(y)) {
-          dueMidnight = new Date(y, m, d).getTime()
+          dueMidnightUtc = Date.UTC(y, m, d)
           formattedDueDate = `${String(d).padStart(2, '0')}/${String(m + 1).padStart(2, '0')}/${y}`
         }
       }
@@ -281,24 +314,25 @@ export function calculateReactivationFee(
         const m = parseInt(parts[1], 10) - 1
         const d = parseInt(parts[2], 10)
         if (!isNaN(y) && !isNaN(m) && !isNaN(d)) {
-          dueMidnight = new Date(y, m, d).getTime()
+          dueMidnightUtc = Date.UTC(y, m, d)
           formattedDueDate = `${String(d).padStart(2, '0')}/${String(m + 1).padStart(2, '0')}/${y}`
         }
       }
     } else {
       const parsed = new Date(dueDateStr)
       if (!isNaN(parsed.getTime())) {
-        dueMidnight = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate()).getTime()
-        formattedDueDate = `${String(parsed.getDate()).padStart(2, '0')}/${String(parsed.getMonth() + 1).padStart(2, '0')}/${parsed.getFullYear()}`
+        const dueYmd = getArgentinaYmd(parsed)
+        dueMidnightUtc = Date.UTC(dueYmd.year, dueYmd.month - 1, dueYmd.day)
+        formattedDueDate = `${String(dueYmd.day).padStart(2, '0')}/${String(dueYmd.month).padStart(2, '0')}/${dueYmd.year}`
       }
     }
   }
 
   // Días corridos transcurridos desde el vencimiento hasta la fecha de pago
   let elapsedDays = 0
-  if (paymentMidnight > dueMidnight) {
-    const diffMs = paymentMidnight - dueMidnight
-    elapsedDays = Math.max(0, Math.floor(diffMs / (1000 * 60 * 60 * 24)))
+  if (paymentMidnightUtc > dueMidnightUtc) {
+    const diffMs = paymentMidnightUtc - dueMidnightUtc
+    elapsedDays = Math.max(0, Math.floor(diffMs / 86_400_000))
   }
 
   // Tolerancia según regla de negocio:
@@ -322,10 +356,10 @@ export function calculateReactivationFee(
   const surchargeAmount = Math.round(safeBase * (surchargePercent / 100))
   const totalAmount = safeBase + surchargeAmount
 
-  const formattedPayDate = `${String(payDay).padStart(2, '0')}/${String(payMonth + 1).padStart(2, '0')}/${payYear}`
+  const formattedPayDate = `${String(payYmd.day).padStart(2, '0')}/${String(payYmd.month).padStart(2, '0')}/${payYmd.year}`
 
-  const tolDate = new Date(dueMidnight + toleranceDays * 24 * 60 * 60 * 1000)
-  const formattedToleranceEndDate = `${String(tolDate.getDate()).padStart(2, '0')}/${String(tolDate.getMonth() + 1).padStart(2, '0')}/${tolDate.getFullYear()}`
+  const tolDate = new Date(dueMidnightUtc + toleranceDays * 86_400_000)
+  const formattedToleranceEndDate = `${String(tolDate.getUTCDate()).padStart(2, '0')}/${String(tolDate.getUTCMonth() + 1).padStart(2, '0')}/${tolDate.getUTCFullYear()}`
   const isInTolerancePeriod = elapsedDays > 0 && elapsedDays <= toleranceDays
 
   return {

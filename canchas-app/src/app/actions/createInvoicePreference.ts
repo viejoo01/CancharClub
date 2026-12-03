@@ -1,8 +1,9 @@
 'use server'
 
-import { createClient, createServiceClient } from '@/lib/supabase/server'
+import { createServiceClient } from '@/lib/supabase/server'
 import { MercadoPagoConfig, Preference } from 'mercadopago'
 import { calculateInvoiceSurcharge } from '@/lib/billing/dunning'
+import { assertTenantAdmin } from '@/lib/auth-security'
 
 export interface CreatePreferenceResult {
   success: boolean
@@ -13,39 +14,20 @@ export interface CreatePreferenceResult {
 }
 
 export async function createInvoicePreference(invoiceId: string): Promise<CreatePreferenceResult> {
-  const supabase = await createClient()
-
-  // 1. Validar sesión del usuario
-  const { data: { user }, error: authErr } = await supabase.auth.getUser()
-  if (authErr || !user) {
-    return { success: false, error: 'Usuario no autenticado' }
+  // 1. Validar sesión y rol TENANT_ADMIN
+  const auth = await assertTenantAdmin()
+  if (!auth.authorized || !auth.user?.tenantId) {
+    return { success: false, error: auth.error || 'Requiere permisos de Dueño del Club (TENANT_ADMIN).' }
   }
 
   const serviceClient = await createServiceClient()
 
-  // 2. Obtener tenant asociado al usuario autenticado (por email o profile)
-  let { data: tenant } = await serviceClient
+  // 2. Obtener tenant asociado al usuario autenticado
+  const { data: tenant } = await serviceClient
     .from('tenants')
-    .select('id, name, email')
-    .eq('email', user.email)
+    .select('id, name, email, mp_preapproval_id, description')
+    .eq('id', auth.user.tenantId)
     .maybeSingle()
-
-  if (!tenant) {
-    const { data: profile } = await serviceClient
-      .from('profiles')
-      .select('tenant_id')
-      .eq('id', user.id)
-      .maybeSingle()
-
-    if (profile?.tenant_id) {
-      const { data: t } = await serviceClient
-        .from('tenants')
-        .select('id, name, email')
-        .eq('id', profile.tenant_id)
-        .maybeSingle()
-      tenant = t
-    }
-  }
 
   if (!tenant) {
     return { success: false, error: 'No se encontró el club asociado' }
@@ -67,16 +49,28 @@ export async function createInvoicePreference(invoiceId: string): Promise<Create
     return { success: false, error: 'La factura ya se encuentra saldada' }
   }
 
-  // 2. Calcular recargo dinámico por mora
+  let isLinkedCard = Boolean(tenant.mp_preapproval_id)
+  if (!isLinkedCard && tenant.description) {
+    try {
+      const meta = JSON.parse(tenant.description) as { card_linked?: boolean }
+      if (meta.card_linked) isLinkedCard = true
+    } catch {}
+  }
+
+  // 2. Calcular recargo dinámico por mora (UTC-3 y ventana según tarjeta vinculada o manual)
   const baseAmount = Number(invoice.amount)
   const dueDate = invoice.due_date || invoice.created_at
-  const breakdown = calculateInvoiceSurcharge(baseAmount, dueDate)
+  const breakdown = calculateInvoiceSurcharge(baseAmount, dueDate, { isLinkedCard })
 
   try {
-    // 4. Crear la preferencia en Mercado Pago
+    // 4. Crear la preferencia en Mercado Pago (fail-closed sin credenciales reales)
     const mpAccessToken = process.env.MP_SUPERADMIN_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN || ''
+    if (!mpAccessToken || mpAccessToken.startsWith('TEST-0000000000000000')) {
+      return { success: false, error: 'Pasarela de Mercado Pago no configurada en el servidor.' }
+    }
+
     const client = new MercadoPagoConfig({
-      accessToken: mpAccessToken || 'TEST-0000000000000000'
+      accessToken: mpAccessToken
     })
 
     const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://www.cancharclub.com.ar'
@@ -109,7 +103,7 @@ export async function createInvoicePreference(invoiceId: string): Promise<Create
       body: {
         items,
         payer: {
-          email: tenant.email || user.email || 'club@cancharclub.com.ar',
+          email: tenant.email || auth.user.email || 'club@cancharclub.com.ar',
           name: tenant.name || 'Club'
         },
         external_reference: invoice.id,
@@ -124,6 +118,9 @@ export async function createInvoicePreference(invoiceId: string): Promise<Create
         },
         auto_return: 'approved',
         statement_descriptor: 'CANCHARCLUB'
+      },
+      requestOptions: {
+        idempotencyKey: `invoice_pref_${invoice.id}_${breakdown.totalAmount}`
       }
     })
 

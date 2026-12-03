@@ -1,6 +1,6 @@
 import type { Metadata } from 'next'
 import { createServiceClient } from '@/lib/supabase/server'
-import { formatARS } from '@/lib/utils'
+import { formatARS, extractPublicClubDescription } from '@/lib/utils'
 
 interface Props {
   params: Promise<{ slug: string }>
@@ -71,8 +71,9 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     const sportsText = sportsList.length > 0 ? sportsList.join(', ') : 'Pádel, Fútbol y Tenis'
 
     const title = `${clubName} | Turnos y Canchas Online${city}`
+    const publicDescription = extractPublicClubDescription(club.description)
     const description =
-      club.description ||
+      publicDescription ||
       `Reservá tu cancha online en ${clubName}${city}. Canchas disponibles de ${sportsText} desde ${formatARS(
         minPrice
       )}. Turnos en vivo y confirmación con seña inmediata por Mercado Pago.`
@@ -208,7 +209,8 @@ export default async function ClubLayout({ params, children }: Props) {
             '@id': `${baseUrl}/club/${slug}#place`,
             name: club.name,
             description:
-              club.description || `Complejo deportivo ${club.name}. Turnos y reservas online en tiempo real.`,
+              extractPublicClubDescription(club.description) ||
+              `Complejo deportivo ${club.name}. Turnos y reservas online en tiempo real.`,
             url: `${baseUrl}/club/${slug}`,
             priceRange: '$$',
             telephone: club.phone_whatsapp ? `+${club.phone_whatsapp.replace(/\D/g, '')}` : undefined,

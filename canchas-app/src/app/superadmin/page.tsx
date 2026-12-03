@@ -42,9 +42,7 @@ import {
   ChevronUp,
   Activity,
   FileText,
-  CheckCircle,
-  HelpCircle,
-  Share2
+  CheckCircle
 } from 'lucide-react'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -87,7 +85,7 @@ import {
   type SuperadminUserItem, 
   type SuperadminTenantItem 
 } from '@/actions/superadmin.actions'
-import { recordClubSubscriptionPayment, undoSubscriptionRevocationAction } from '@/actions/saas-billing.actions'
+import { undoSubscriptionRevocationAction } from '@/actions/saas-billing.actions'
 import { exportToCsv } from '@/lib/export'
 import { toast } from 'sonner'
 
@@ -566,32 +564,6 @@ export default function SuperadminPage() {
       rows,
     })
     toast.success('Directorio de clubes exportado exitosamente a CSV/Excel')
-  }
-
-  const handleRegisterPayment = async (tenantId: string, clubName: string, amount: number) => {
-    try {
-      const res = await recordClubSubscriptionPayment(tenantId, `Cobro mensual de ${formatARS(amount)} registrado desde Superadmin`)
-      if (res.success) {
-        setTenants(prev => prev.map(t => {
-          if (t.id === tenantId) {
-            return {
-              ...t,
-              subscription_status: 'AL_DIA',
-              last_paid: new Date().toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit', year: 'numeric' })
-            }
-          }
-          return t
-        }))
-        toast.success(`Pago mensual registrado para ${clubName}`, {
-          description: `Se acreditó la cuota mensual de ${formatARS(amount)} en la base de datos.`
-        })
-      } else {
-        toast.error('Error al registrar pago en base de datos: ' + (res.error || ''))
-      }
-    } catch (err) {
-      console.error(err)
-      toast.error('Error al registrar pago')
-    }
   }
 
   const handleTriggerManualAutoDebit = async (tenantId: string, clubName: string) => {

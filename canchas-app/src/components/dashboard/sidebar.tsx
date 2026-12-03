@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo, useSyncExternalStore } from 'react'
 import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
 import { 
@@ -67,6 +67,26 @@ interface SidebarProps {
   trialDueDate?: string
   onCollapseToggle?: () => void
   isCollapsed?: boolean
+}
+
+function subscribeToSidebarPrefs(callback: () => void) {
+  if (typeof window === 'undefined') return () => {}
+  window.addEventListener('canchar-sidebar-prefs-changed', callback)
+  window.addEventListener('storage', callback)
+  return () => {
+    window.removeEventListener('canchar-sidebar-prefs-changed', callback)
+    window.removeEventListener('storage', callback)
+  }
+}
+
+function subscribeToCollapsedSections(callback: () => void) {
+  if (typeof window === 'undefined') return () => {}
+  window.addEventListener('canchar-sidebar-collapsed-changed', callback)
+  window.addEventListener('storage', callback)
+  return () => {
+    window.removeEventListener('canchar-sidebar-collapsed-changed', callback)
+    window.removeEventListener('storage', callback)
+  }
 }
 
 export function Sidebar({ 
@@ -269,21 +289,32 @@ export function Sidebar({
     setCurrentPath(pathname)
     setNavigatingHref(null)
   }
-  const [preferences, setPreferences] = useState<SidebarNavPreferences>({ order: [], hidden: [] })
+  const prefsKey = `canchar_sidebar_nav_prefs_${effectiveTenantId || 'default'}`
 
-  // Cargar preferencias locales tras el montaje para evitar Hydration Mismatch
-  useEffect(() => {
-    try {
-      const raw = localStorage.getItem('canchar_sidebar_nav_prefs_' + (effectiveTenantId || 'default'))
-      if (raw) {
-        const parsed = JSON.parse(raw)
-        setPreferences({
-          order: Array.isArray(parsed.order) ? parsed.order : [],
-          hidden: Array.isArray(parsed.hidden) ? parsed.hidden : [],
-        })
+  const rawPrefsJson = useSyncExternalStore(
+    subscribeToSidebarPrefs,
+    () => {
+      try {
+        return localStorage.getItem(prefsKey)
+      } catch {
+        return null
       }
-    } catch {}
-  }, [effectiveTenantId])
+    },
+    () => null
+  )
+
+  const preferences = useMemo<SidebarNavPreferences>(() => {
+    if (!rawPrefsJson) return { order: [], hidden: [] }
+    try {
+      const parsed = JSON.parse(rawPrefsJson) as { order?: unknown; hidden?: unknown }
+      return {
+        order: Array.isArray(parsed.order) ? (parsed.order as string[]) : [],
+        hidden: Array.isArray(parsed.hidden) ? (parsed.hidden as string[]) : [],
+      }
+    } catch {
+      return { order: [], hidden: [] }
+    }
+  }, [rawPrefsJson])
 
   // Sincronizar con el servidor
   useEffect(() => {
@@ -292,64 +323,49 @@ export function Sidebar({
 
     getClubSidebarPreferences(effectiveTenantId).then((serverPrefs) => {
       if (serverPrefs) {
-        setPreferences(serverPrefs)
         try {
           localStorage.setItem(currentKey, JSON.stringify(serverPrefs))
+          window.dispatchEvent(new CustomEvent('canchar-sidebar-prefs-changed'))
         } catch {}
       }
     }).catch(() => {})
   }, [effectiveTenantId])
 
-  // Escuchar cambios de preferencias entre pestañas o instancias
-  useEffect(() => {
-    const handler = () => {
-      if (!effectiveTenantId) return
-      const currentKey = `canchar_sidebar_nav_prefs_${effectiveTenantId}`
+  // Estado para colapsar/desplegar secciones (con persistencia en localStorage sin cascades)
+  const rawCollapsedJson = useSyncExternalStore(
+    subscribeToCollapsedSections,
+    () => {
       try {
-        const raw = localStorage.getItem(currentKey)
-        if (raw) {
-          const parsed = JSON.parse(raw)
-          setPreferences({
-            order: Array.isArray(parsed.order) ? parsed.order : [],
-            hidden: Array.isArray(parsed.hidden) ? parsed.hidden : [],
-          })
-        }
-      } catch {}
-    }
-    window.addEventListener('canchar-sidebar-prefs-changed', handler)
-    return () => window.removeEventListener('canchar-sidebar-prefs-changed', handler)
-  }, [effectiveTenantId])
-
-    // Estado para colapsar/desplegar secciones (con persistencia en localStorage)
-  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({})
-
-  // Cargar secciones colapsadas tras el montaje para evitar Hydration Mismatch
-  useEffect(() => {
-    try {
-      const raw = localStorage.getItem('canchar_sidebar_collapsed_sections')
-      if (raw) {
-        setCollapsedSections(JSON.parse(raw))
+        return localStorage.getItem('canchar_sidebar_collapsed_sections')
+      } catch {
+        return null
       }
-    } catch {}
-  }, [])
+    },
+    () => null
+  )
+
+  const collapsedSections = useMemo<Record<string, boolean>>(() => {
+    if (!rawCollapsedJson) return {}
+    try {
+      const parsed = JSON.parse(rawCollapsedJson) as Record<string, boolean>
+      return parsed && typeof parsed === 'object' ? parsed : {}
+    } catch {
+      return {}
+    }
+  }, [rawCollapsedJson])
 
   const toggleSectionCollapse = (sectionId: string) => {
-    setCollapsedSections((prev) => {
-      const next = { ...prev, [sectionId]: !prev[sectionId] }
-      try {
-        localStorage.setItem('canchar_sidebar_collapsed_sections', JSON.stringify(next))
-      } catch {}
-      return next
-    })
+    const next = { ...collapsedSections, [sectionId]: !collapsedSections[sectionId] }
+    try {
+      localStorage.setItem('canchar_sidebar_collapsed_sections', JSON.stringify(next))
+      window.dispatchEvent(new CustomEvent('canchar-sidebar-collapsed-changed'))
+    } catch {}
   }
 
   const handleSavePreferences = (newPrefs: SidebarNavPreferences) => {
-    setPreferences(newPrefs)
-    if (effectiveTenantId) {
-      try {
-        localStorage.setItem(`canchar_sidebar_nav_prefs_${effectiveTenantId}`, JSON.stringify(newPrefs))
-      } catch {}
-    }
+    try {
+      localStorage.setItem(prefsKey, JSON.stringify(newPrefs))
+    } catch {}
     window.dispatchEvent(new CustomEvent('canchar-sidebar-prefs-changed'))
   }
 

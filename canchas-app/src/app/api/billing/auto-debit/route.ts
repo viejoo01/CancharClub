@@ -5,7 +5,7 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import { verifyCronRequest } from '@/lib/cron-auth'
 import { getCurrentUserProfile } from '@/lib/auth-security'
-import { executeTenantAutoDebit } from '@/actions/saas-billing.actions'
+import { executeTenantAutoDebit } from '@/lib/billing/saas-billing-internal.server'
 import { createServiceClient } from '@/lib/supabase/server'
 
 export const dynamic = 'force-dynamic'
@@ -19,15 +19,14 @@ export async function POST(request: NextRequest) {
       body = {}
     }
 
-    // 1. Verificar autorización (Cron Secret o Perfil Autenticado)
+    // 1. Verificar autorización (Cron Secret o Perfil Autenticado TENANT_ADMIN / SUPERADMIN)
     const cronAuth = verifyCronRequest(request)
     const userProfile = await getCurrentUserProfile()
 
     const isAuthorizedCron = cronAuth.authorized
     const isAuthorizedUser = userProfile && (
       userProfile.role === 'SUPERADMIN' ||
-      userProfile.role === 'TENANT_ADMIN' ||
-      userProfile.role === 'TENANT_STAFF'
+      userProfile.role === 'TENANT_ADMIN'
     )
 
     if (!isAuthorizedCron && !isAuthorizedUser) {

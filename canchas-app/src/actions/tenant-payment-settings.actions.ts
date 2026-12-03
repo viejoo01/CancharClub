@@ -12,6 +12,7 @@ import { createServiceClient } from '@/lib/supabase/server'
 import { revalidatePath } from 'next/cache'
 import { assertTenantAdmin, assertTenantMember, resolveEffectiveTenantId } from '@/lib/auth-security'
 import { sanitizeText } from '@/lib/sanitize'
+import { encryptSecretToken } from '@/lib/crypto/token-cipher.server'
 
 export interface TenantPaymentSettings {
   tenantId: string
@@ -31,7 +32,7 @@ export interface TenantPaymentSettings {
 
 const paymentSettingsCache = new Map<string, { data: TenantPaymentSettings; expiresAt: number }>()
 
-export async function invalidatePaymentSettingsCache(tenantId?: string | null) {
+async function invalidatePaymentSettingsCache(tenantId?: string | null) {
   if (tenantId) paymentSettingsCache.delete(tenantId)
   else paymentSettingsCache.clear()
 }
@@ -45,13 +46,13 @@ export async function getTenantPaymentSettings(tenantId?: string | null): Promis
     const effectiveTenantId = await resolveEffectiveTenantId(tenantId)
     if (!effectiveTenantId) return null
 
+    const authCheck = await assertTenantMember(effectiveTenantId)
+    if (!authCheck.authorized) return null
+
     const cached = paymentSettingsCache.get(effectiveTenantId)
     if (cached && cached.expiresAt > Date.now()) {
       return cached.data
     }
-
-    const authCheck = await assertTenantMember(effectiveTenantId)
-    if (!authCheck.authorized) return null
 
     const supabase = await createServiceClient()
     const { data: tenant, error } = await supabase
@@ -304,7 +305,7 @@ export async function saveTenantMpCredentials(
     const { error } = await supabase
       .from('tenants')
       .update({
-        mp_access_token: trimmedToken,
+        mp_access_token: encryptSecretToken(trimmedToken),
         mp_public_key: data.publicKey?.trim() || null,
         mp_collector_id: collectorId,
         mp_connected_at: new Date().toISOString(),

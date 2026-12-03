@@ -5,7 +5,9 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase/server'
-import { verifyMpOAuthState } from '@/actions/mp-marketplace.actions'
+import { verifyMpOAuthState } from '@/lib/mercadopago/oauth.server'
+import { assertTenantAdmin } from '@/lib/auth-security'
+import { encryptSecretToken } from '@/lib/crypto/token-cipher.server'
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url)
@@ -13,7 +15,7 @@ export async function GET(request: NextRequest) {
   const rawState = searchParams.get('state')
   const error = searchParams.get('error')
 
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://cancharclub.com.ar'
+  const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://www.cancharclub.com.ar'
 
   if (error || !code || !rawState) {
     console.error('[MP OAuth Callback] Error or missing params:', { error, code, rawState })
@@ -28,6 +30,13 @@ export async function GET(request: NextRequest) {
   }
 
   const tenantId = stateVerification.tenantId
+
+  // 2. Verificar que el usuario con sesión activa sea TENANT_ADMIN del club indicado en state
+  const auth = await assertTenantAdmin(tenantId)
+  if (!auth.authorized) {
+    console.error('[MP OAuth Callback] ALERTA DE SEGURIDAD: Callback sin sesión admin válida para tenant:', tenantId)
+    return NextResponse.redirect(`${appUrl}/dashboard/plan?mp_error=unauthorized`)
+  }
 
   try {
     const clientId = process.env.MP_CLIENT_ID
@@ -69,8 +78,8 @@ export async function GET(request: NextRequest) {
     await supabase
       .from('tenants')
       .update({
-        mp_access_token: accessToken,
-        mp_refresh_token: refreshToken,
+        mp_access_token: encryptSecretToken(accessToken),
+        mp_refresh_token: refreshToken ? encryptSecretToken(refreshToken) : null,
         mp_collector_id: collectorId,
         mp_connected_at: new Date().toISOString(),
         mp_marketplace_fee_pct: 0, // 0% fee - La plataforma no retiene cargos por reserva

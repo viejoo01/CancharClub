@@ -24,6 +24,51 @@ export interface TokenizeCardParams {
   identificationNumber: string
 }
 
+const MP_SDK_SRC = 'https://sdk.mercadopago.com/js/v2'
+
+/**
+ * Garantiza que el SDK v2 oficial de Mercado Pago esté cargado en window antes de tokenizar.
+ * Evita race conditions si el usuario envía el formulario antes de que termine el lazy load.
+ */
+export async function ensureMercadoPagoSdkLoaded(timeoutMs = 10000): Promise<boolean> {
+  if (typeof window === 'undefined') return false
+  if (window.MercadoPago) return true
+
+  return new Promise<boolean>((resolve) => {
+    const start = Date.now()
+    let settled = false
+
+    const finish = (ok: boolean) => {
+      if (settled) return
+      settled = true
+      resolve(ok)
+    }
+
+    const existingScript = document.querySelector<HTMLScriptElement>(
+      `script[src="${MP_SDK_SRC}"]`
+    )
+
+    if (!existingScript) {
+      const script = document.createElement('script')
+      script.src = MP_SDK_SRC
+      script.async = true
+      script.onload = () => finish(Boolean(window.MercadoPago))
+      script.onerror = () => finish(false)
+      document.head.appendChild(script)
+    }
+
+    const interval = window.setInterval(() => {
+      if (window.MercadoPago) {
+        window.clearInterval(interval)
+        finish(true)
+      } else if (Date.now() - start >= timeoutMs) {
+        window.clearInterval(interval)
+        finish(false)
+      }
+    }, 100)
+  })
+}
+
 /**
  * Tokeniza una tarjeta directamente en el navegador del cliente contra la API de Mercado Pago MLA
  * evitando que los números completos de tarjeta y el CVV viajen a los servidores de CancharClub (PCI-DSS SAQ A-EP).
@@ -36,8 +81,13 @@ export async function tokenizeCardWithMercadoPagoClient(
     return { success: false, error: 'NEXT_PUBLIC_MP_PUBLIC_KEY no configurada' }
   }
 
-  if (typeof window === 'undefined' || !window.MercadoPago) {
-    return { success: false, error: 'SDK de Mercado Pago v2 no disponible en ventana' }
+  if (typeof window === 'undefined') {
+    return { success: false, error: 'La tokenización de tarjeta requiere un navegador activo' }
+  }
+
+  const sdkReady = await ensureMercadoPagoSdkLoaded()
+  if (!sdkReady || !window.MercadoPago) {
+    return { success: false, error: 'No se pudo cargar el SDK de Mercado Pago v2 en el navegador' }
   }
 
   try {
@@ -66,7 +116,7 @@ export async function tokenizeCardWithMercadoPagoClient(
     return { success: false, error: 'Mercado Pago no retornó un token de tarjeta válido' }
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err)
-    console.warn('[MercadoPagoClient] Falló la tokenización en el navegador, fallback a backend seguro:', message)
+    console.warn('[MercadoPagoClient] Error al tokenizar tarjeta en el navegador:', message)
     return { success: false, error: message }
   }
 }

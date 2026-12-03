@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback } from 'react'
 import Link from 'next/link'
+import Script from 'next/script'
 import { useRouter } from 'next/navigation'
 import { 
   CreditCard, 
@@ -52,6 +53,7 @@ import {
   isValidDni,
   isValidCardholder
 } from '@/lib/card-validation'
+import { tokenizeCardWithMercadoPagoClient } from '@/lib/mercadopago-client'
 import { toast } from 'sonner'
 import { SAAS_PLANS_LIST, getPlanByCourtsCount } from '@/config/saas-plans'
 import { useTenantId, useUserRole } from '@/hooks/use-tenant-id'
@@ -368,12 +370,29 @@ export default function ClubPlanPage() {
     try {
       const activeTenant = tenantId || planDetails?.tenantId || '00000000-0000-0000-0000-000000000001'
 
+      // Tokenización directa en navegador contra Mercado Pago SDK v2 (PCI-DSS SAQ A-EP: cero PAN/CVV al servidor)
+      const tokenRes = await tokenizeCardWithMercadoPagoClient({
+        cardNumber: cleanNum,
+        cardholderName: cardHolder.toUpperCase().trim(),
+        cardExpiration: cardExpiry,
+        securityCode: cardCvv,
+        identificationNumber: cardDni.trim(),
+      })
+
+      if (!tokenRes.success || !tokenRes.token) {
+        toast.error('No se pudo tokenizar la tarjeta con Mercado Pago', {
+          description: tokenRes.error || 'Recargá la página e intentá nuevamente.',
+        })
+        return
+      }
+
       const res = await validateAndRegisterCardWithMercadoPago({
         tenantId: activeTenant,
-        cardNumber: cleanNum,
+        cardTokenId: tokenRes.token,
+        cardBrand: brandInfo.brand,
+        cardLast4: cleanNum.slice(-4),
         cardHolder: cardHolder.toUpperCase().trim(),
         cardExpiry,
-        cardCvv,
         cardDni: cardDni.trim(),
       })
 
@@ -1959,6 +1978,8 @@ export default function ClubPlanPage() {
           loadPlanData(true)
         }}
       />
+      {/* Script oficial de Mercado Pago SDK v2 para tokenización PCI-DSS */}
+      <Script src="https://sdk.mercadopago.com/js/v2" strategy="afterInteractive" />
     </div>
   )
 }

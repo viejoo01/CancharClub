@@ -136,13 +136,26 @@ export async function toggleCourtLight(
   // 1. Shelly Cloud REST API (100% cloud, sin depender de red local)
   if (relayType === 'SHELLY_CLOUD' || (cloudConfig?.authKey && cloudConfig?.deviceId)) {
     try {
-      const server = (cloudConfig?.server && isSafeShellyCloudServer(cloudConfig.server))
-        ? cloudConfig.server.trim()
+      let resolvedAuthKey = cloudConfig?.authKey || ''
+      let resolvedDeviceId = cloudConfig?.deviceId || ''
+      let resolvedServer = cloudConfig?.server
+      if (!resolvedAuthKey || resolvedAuthKey.startsWith('••••')) {
+        const rawConfigs = await getRawCourtLightConfigsInternal(court.tenant_id)
+        const stored = rawConfigs[courtId]?.cloud_config
+        if (stored) {
+          resolvedAuthKey = stored.authKey || ''
+          resolvedDeviceId = resolvedDeviceId || stored.deviceId || ''
+          resolvedServer = resolvedServer || stored.server
+        }
+      }
+
+      const server = (resolvedServer && isSafeShellyCloudServer(resolvedServer))
+        ? resolvedServer.trim()
         : 'shelly-api.shelly.cloud'
       const turnCmd = isOn !== null ? (isOn ? 'on' : 'off') : 'to_state'
       const formData = new URLSearchParams()
-      formData.append('id', cloudConfig?.deviceId || '')
-      formData.append('auth_key', cloudConfig?.authKey || '')
+      formData.append('id', resolvedDeviceId)
+      formData.append('auth_key', resolvedAuthKey)
       formData.append('channel', String(relayChannel || 0))
       formData.append('turn', turnCmd)
 
@@ -260,9 +273,69 @@ export async function toggleCourtLight(
 
 const lightConfigsCache = new Map<string, { data: Record<string, Partial<CourtLightConfigData>>; expiresAt: number }>()
 
-export async function invalidateLightConfigsCache(tenantId?: string | null) {
+async function invalidateLightConfigsCache(tenantId?: string | null) {
   if (tenantId) lightConfigsCache.delete(tenantId)
   else lightConfigsCache.clear()
+}
+
+function maskLightConfigs(configs: Record<string, Partial<CourtLightConfigData>>): Record<string, Partial<CourtLightConfigData>> {
+  const masked: Record<string, Partial<CourtLightConfigData>> = {}
+  for (const [k, v] of Object.entries(configs)) {
+    if (v?.cloud_config?.authKey) {
+      const raw = v.cloud_config.authKey
+      masked[k] = {
+        ...v,
+        cloud_config: {
+          ...v.cloud_config,
+          authKey: raw.length > 4 ? `••••${raw.slice(-4)}` : '••••',
+        },
+      }
+    } else {
+      masked[k] = v
+    }
+  }
+  return masked
+}
+
+async function getRawCourtLightConfigsInternal(tenantId: string): Promise<Record<string, Partial<CourtLightConfigData>>> {
+  const cached = lightConfigsCache.get(tenantId)
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data
+  }
+
+  const supabase = await createServiceClient()
+  let configs: Record<string, Partial<CourtLightConfigData>> = {}
+  const { data: dbLights, error: dbLightsErr } = await supabase
+    .from('court_lights')
+    .select('*')
+    .eq('tenant_id', tenantId)
+
+  if (!dbLightsErr && dbLights && dbLights.length > 0) {
+    for (const r of dbLights) {
+      configs[r.court_id] = {
+        court_id: r.court_id,
+        is_on: r.is_on,
+        is_auto_mode: r.auto_schedule,
+        relay_type: r.relay_type as RelayType,
+        last_state_change: r.last_state_change || new Date().toISOString(),
+      }
+    }
+  } else {
+    const { data } = await supabase
+      .from('audit_log')
+      .select('new_data')
+      .eq('tenant_id', tenantId)
+      .eq('action', 'COURT_LIGHT_CONFIG')
+      .order('created_at', { ascending: false })
+      .limit(1)
+
+    if (data && data.length > 0 && data[0].new_data) {
+      configs = (data[0].new_data as { configs: Record<string, Partial<CourtLightConfigData>> }).configs || {}
+    }
+  }
+
+  lightConfigsCache.set(tenantId, { data: configs, expiresAt: Date.now() + 60000 })
+  return configs
 }
 
 /**
@@ -272,50 +345,11 @@ export async function getCourtLightConfigs(tenantId: string): Promise<Record<str
   try {
     if (!tenantId) return {}
 
-    const cached = lightConfigsCache.get(tenantId)
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached.data
-    }
-
     const auth = await assertTenantMember(tenantId)
     if (!auth.authorized) return {}
 
-    const supabase = await createServiceClient()
-
-    // 1. Intentar consultar tabla relacional dedicada court_lights
-    let configs: Record<string, Partial<CourtLightConfigData>> = {}
-    const { data: dbLights, error: dbLightsErr } = await supabase
-      .from('court_lights')
-      .select('*')
-      .eq('tenant_id', tenantId)
-
-    if (!dbLightsErr && dbLights && dbLights.length > 0) {
-      for (const r of dbLights) {
-        configs[r.court_id] = {
-          court_id: r.court_id,
-          is_on: r.is_on,
-          is_auto_mode: r.auto_schedule,
-          relay_type: r.relay_type as RelayType,
-          last_state_change: r.last_state_change || new Date().toISOString(),
-        }
-      }
-    } else {
-      // 2. Fallback retrocompatible a audit_log
-      const { data } = await supabase
-        .from('audit_log')
-        .select('new_data')
-        .eq('tenant_id', tenantId)
-        .eq('action', 'COURT_LIGHT_CONFIG')
-        .order('created_at', { ascending: false })
-        .limit(1)
-
-      if (data && data.length > 0 && data[0].new_data) {
-        configs = (data[0].new_data as { configs: Record<string, Partial<CourtLightConfigData>> }).configs || {}
-      }
-    }
-
-    lightConfigsCache.set(tenantId, { data: configs, expiresAt: Date.now() + 60000 })
-    return configs
+    const rawConfigs = await getRawCourtLightConfigsInternal(tenantId)
+    return maskLightConfigs(rawConfigs)
   } catch {
     return {}
   }
@@ -333,6 +367,18 @@ export async function saveCourtLightConfig(
     const auth = await assertTenantMember(tenantId)
     if (!auth.authorized) return { success: false, error: auth.error || 'No autorizado' }
 
+    const supabase = await createServiceClient()
+    const { data: courtOwner } = await supabase
+      .from('courts')
+      .select('id')
+      .eq('id', courtId)
+      .eq('tenant_id', tenantId)
+      .maybeSingle()
+
+    if (!courtOwner) {
+      return { success: false, error: 'Cancha no encontrada o no pertenece a este club.' }
+    }
+
     // Validar protecciones SSRF si se suministra configuración cloud
     if (config.cloud_config?.webhookUrl) {
       const urlCheck = isSafePublicWebhookUrl(config.cloud_config.webhookUrl)
@@ -347,9 +393,22 @@ export async function saveCourtLightConfig(
       }
     }
 
-    const supabase = await createServiceClient()
-    const current = await getCourtLightConfigs(tenantId)
-    current[courtId] = { ...(current[courtId] || {}), ...config }
+    const current = await getRawCourtLightConfigsInternal(tenantId)
+    const prevCloud = current[courtId]?.cloud_config
+    const nextCloud = config.cloud_config
+      ? {
+          ...config.cloud_config,
+          authKey: (!config.cloud_config.authKey || config.cloud_config.authKey.startsWith('••••'))
+            ? (prevCloud?.authKey || '')
+            : config.cloud_config.authKey,
+        }
+      : prevCloud
+
+    current[courtId] = {
+      ...(current[courtId] || {}),
+      ...config,
+      ...(nextCloud ? { cloud_config: nextCloud } : {}),
+    }
 
     // 1. Guardar de forma relacional en tabla court_lights
     try {

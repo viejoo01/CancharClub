@@ -10,15 +10,18 @@ export const revalidate = 0
 
 export async function GET() {
   const startTime = Date.now()
+  const isProd = process.env.NODE_ENV === 'production'
+  const noStoreHeaders = {
+    'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+  }
 
   try {
     const supabase = await createServiceClient()
 
-    // 1. Consulta liviana y directa a la base de datos para resetear el timer de inactividad
-    const { data, error } = await supabase
+    // 1. Consulta liviana sin lectura de filas para mantener despierta la BD Supabase
+    const { count, error } = await supabase
       .from('tenants')
-      .select('id, name')
-      .limit(1)
+      .select('id', { count: 'exact', head: true })
 
     const latencyMs = Date.now() - startTime
 
@@ -28,11 +31,11 @@ export async function GET() {
         {
           status: 'degraded',
           database: 'error',
-          error: error.message,
+          error: isProd ? 'Database health check failed' : error.message,
           latencyMs,
           timestamp: new Date().toISOString(),
         },
-        { status: 503 }
+        { status: 503, headers: noStoreHeaders }
       )
     }
 
@@ -40,16 +43,14 @@ export async function GET() {
       {
         status: 'healthy',
         database: 'awake',
-        tenantsFound: data?.length ?? 0,
+        tenantsFound: count ?? 0,
         latencyMs,
         environment: process.env.NODE_ENV || 'production',
         timestamp: new Date().toISOString(),
       },
       {
         status: 200,
-        headers: {
-          'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
-        },
+        headers: noStoreHeaders,
       }
     )
   } catch (err: unknown) {
@@ -60,11 +61,11 @@ export async function GET() {
       {
         status: 'unhealthy',
         database: 'unreachable',
-        error: message,
+        error: isProd ? 'Internal health check error' : message,
         latencyMs: Date.now() - startTime,
         timestamp: new Date().toISOString(),
       },
-      { status: 500 }
+      { status: 500, headers: noStoreHeaders }
     )
   }
 }

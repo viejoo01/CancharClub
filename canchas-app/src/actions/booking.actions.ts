@@ -34,16 +34,16 @@ import {
   markWaitlistAsClaimed,
   getWaitlistActivePriorities,
 } from './waitlist.actions'
-import { sendAutomatedBookingConfirmation } from './whatsapp-bot.actions'
+import { sendAutomatedBookingConfirmationInternal } from '@/lib/whatsapp-bot-internal.server'
 import { addVenueBooking, getVenueBookings, cancelVenueBooking } from '@/config/venues-data'
-import { applyWalletCreditAction, refundWalletCreditForBooking } from './coupons-and-wallet.actions'
+import { applyWalletCreditInternal, refundWalletCreditForBookingInternal } from '@/lib/wallet.server'
 import { assertTenantMember, resolveEffectiveTenantId } from '@/lib/auth-security'
 import { isPlayerBlocked } from './players.actions'
-import { recordClubNotification } from './notifications.actions'
-import { invalidateCalendarBookingsCache } from './club.actions'
-import { invalidateDailyCashReportCache } from './analytics.actions'
+import { recordClubNotification } from '@/lib/notifications/club-notifications.server'
+import { invalidateCalendarBookingsCache, invalidateDailyCashReportCache } from '@/lib/cache/server-caches.server'
 import { resolveOfficialSlotPrice } from '@/lib/booking-pricing.server'
-import { getOrRefreshTenantMpToken, refreshTenantMpToken } from './mp-marketplace.actions'
+import { getOrRefreshTenantMpToken, refreshTenantMpToken } from '@/lib/mercadopago/oauth.server'
+import { decryptSecretToken } from '@/lib/crypto/token-cipher.server'
 import { checkRateLimit, getClientIpFromHeaders } from '@/lib/rate-limiter'
 
 function isValidUuid(id?: string | null): boolean {
@@ -95,6 +95,7 @@ export async function initiateOnlineCheckout(
   payload: CreateBookingPayload,
   courtSlotDuration: 'MIN_60' | 'MIN_90' | 'MIN_120'
 ): Promise<CheckoutResponse> {
+  let rollbackCheckout: ((reason: string) => Promise<void>) | null = null
   try {
     // 0. VERIFICACIÓN DE TENANT VÁLIDO (Zero-Trust)
     if (!payload.tenant_id || !isValidUuid(payload.tenant_id)) {
@@ -348,7 +349,7 @@ export async function initiateOnlineCheckout(
       // El descuento de billetera no puede superar la seña oficial requerida
       const maxApplicableWallet = Math.min(walletRequestedArs, officialDepositArs)
 
-      const walletRes = await applyWalletCreditAction(
+      const walletRes = await applyWalletCreditInternal(
         payload.customer_phone,
         maxApplicableWallet,
         effectiveTenantId,
@@ -373,7 +374,7 @@ export async function initiateOnlineCheckout(
     // Si el usuario intentó forzar deposit_amount_ars <= 0 sin haber cubierto la seña con billetera:
     if (officialDepositArs > 0 && finalDepositArs > 0 && Number(payload.deposit_amount_ars) <= 0 && walletActuallyAppliedArs < officialDepositArs) {
       if (walletActuallyAppliedArs > 0) {
-        await refundWalletCreditForBooking(effectiveTenantId, bookingId)
+        await refundWalletCreditForBookingInternal(effectiveTenantId, bookingId)
       }
       await releaseBookingLock(lockKey, bookingId)
       return {
@@ -421,6 +422,43 @@ export async function initiateOnlineCheckout(
     const noteText = `Reserva Online 24hs - Seña: $${finalDepositArs} (${paymentLabel})${walletNotePart}${customerNotesPart}`
 
     let dbInsertSuccess = false
+    let hasRolledBack = false
+
+    rollbackCheckout = async (reason: string) => {
+      if (hasRolledBack) return
+      hasRolledBack = true
+
+      if (dbInsertSuccess) {
+        try {
+          await supabase
+            .from('bookings')
+            .update({
+              status: 'cancelled',
+              staff_notes: noteText
+                ? `${noteText} | [Rollback: ${reason}]`
+                : `[Rollback: ${reason}]`,
+            })
+            .eq('id', bookingId)
+            .eq('tenant_id', effectiveTenantId)
+        } catch (rbErr) {
+          console.warn('[initiateOnlineCheckout] Error revirtiendo booking:', rbErr)
+        }
+      }
+
+      if (walletActuallyAppliedArs > 0) {
+        try {
+          await refundWalletCreditForBookingInternal(effectiveTenantId, bookingId)
+        } catch (walletRbErr) {
+          console.warn('[initiateOnlineCheckout] Error revirtiendo billetera:', walletRbErr)
+        }
+      }
+
+      try {
+        await releaseBookingLock(lockKey, bookingId)
+      } catch (lockRbErr) {
+        console.warn('[initiateOnlineCheckout] Error liberando lock:', lockRbErr)
+      }
+    }
 
     // 2.3 LIMPIEZA PREVENTIVA: Si existe una reserva huérfana en 'pending_deposit' cuyo candado ya venció, cancelarla
     try {
@@ -470,7 +508,7 @@ export async function initiateOnlineCheckout(
       await releaseBookingLock(lockKey, bookingId)
       // Revertir atómicamente el saldo de billetera consumido si falló el insert de la reserva
       if (walletActuallyAppliedArs > 0) {
-        await refundWalletCreditForBooking(effectiveTenantId, bookingId)
+        await refundWalletCreditForBookingInternal(effectiveTenantId, bookingId)
       }
 
       const isExclusionConflict =
@@ -573,10 +611,11 @@ export async function initiateOnlineCheckout(
       // SEGURIDAD: Solo se utiliza el token vinculado por el CLUB. NUNCA el del Superadmin.
       let mpToken = await getOrRefreshTenantMpToken(effectiveTenantId)
       if (!mpToken) {
-        mpToken = tenant?.mp_access_token || null
+        mpToken = decryptSecretToken(tenant?.mp_access_token)
       }
 
       if (!mpToken) {
+        await rollbackCheckout('Club sin cuenta Mercado Pago vinculada')
         return {
           success: false,
           error: 'Este club aún no ha configurado su cuenta de Mercado Pago. Por favor aboná mediante Transferencia Bancaria al Alias del club.',
@@ -585,6 +624,14 @@ export async function initiateOnlineCheckout(
       }
 
       if (mpToken.startsWith('TEST-0000000000000000')) {
+        if (process.env.NODE_ENV === 'production') {
+          await rollbackCheckout('Token de prueba bloqueado en producción')
+          return {
+            success: false,
+            error: 'La cuenta de Mercado Pago del club está en modo de prueba y no puede cobrar en producción.',
+            error_code: 'MP_ERROR',
+          }
+        }
         return {
           success: true,
           booking_id: bookingId,
@@ -656,8 +703,8 @@ export async function initiateOnlineCheckout(
           mp_preference_id: mpPreferenceId,
           mp_init_point: mpInitPoint,
           payment_type: 'MERCADOPAGO',
-          total_amount_ars: payload.total_amount_ars,
-          deposit_amount_ars: payload.deposit_amount_ars,
+          total_amount_ars: finalTotalArs,
+          deposit_amount_ars: finalDepositArs,
           lock_expires_at: new Date(Date.now() + 420_000).toISOString(),
         }
       } catch (mpErr: unknown) {
@@ -723,8 +770,8 @@ export async function initiateOnlineCheckout(
                 mp_preference_id: retryPrefId,
                 mp_init_point: retryInitPoint,
                 payment_type: 'MERCADOPAGO',
-                total_amount_ars: payload.total_amount_ars,
-                deposit_amount_ars: payload.deposit_amount_ars,
+                total_amount_ars: finalTotalArs,
+                deposit_amount_ars: finalDepositArs,
                 lock_expires_at: new Date(Date.now() + 420_000).toISOString(),
               }
             }
@@ -733,7 +780,7 @@ export async function initiateOnlineCheckout(
           }
         }
 
-        await releaseBookingLock(lockKey, bookingId)
+        await rollbackCheckout('Fallo al crear preferencia de Mercado Pago')
         return {
           success: false,
           error: 'No se pudo conectar con Mercado Pago del club. Por favor intentá nuevamente o aboná por transferencia.',
@@ -746,7 +793,7 @@ export async function initiateOnlineCheckout(
     let waConfirmRes: { isSimulated?: boolean; waUrl?: string; success: boolean } | undefined
     if (payload.customer_phone && payload.customer_phone.trim().length >= 6) {
       try {
-        waConfirmRes = await sendAutomatedBookingConfirmation(bookingId)
+        waConfirmRes = await sendAutomatedBookingConfirmationInternal(bookingId)
       } catch (waErr) {
         console.warn('[initiateOnlineCheckout] WhatsApp bot dispatch warning:', waErr)
       }
@@ -777,14 +824,17 @@ export async function initiateOnlineCheckout(
       booking_id: bookingId,
       payment_type: 'TRANSFER',
       bank_details: bankDetails,
-      total_amount_ars: payload.total_amount_ars,
-      deposit_amount_ars: payload.deposit_amount_ars,
+      total_amount_ars: finalTotalArs,
+      deposit_amount_ars: finalDepositArs,
       lock_expires_at: new Date(Date.now() + 420_000).toISOString(),
       wa_url: waConfirmRes?.waUrl,
       wa_is_simulated: waConfirmRes?.isSimulated,
     }
   } catch (error) {
     console.error('[initiateOnlineCheckout] Error:', error)
+    if (rollbackCheckout) {
+      await rollbackCheckout('Error interno inesperado en checkout')
+    }
     return {
       success: false,
       error: 'Error interno del servidor. Por favor intentá nuevamente.',
@@ -869,20 +919,21 @@ export async function createManualBooking(
       return { success: false, error: authCheck.error || 'Sin permisos para cargar reservas en este club' }
     }
 
-    // Obtener detalles de la cancha (deporte y duración de slot)
+    const effectiveTenantId = (isValidUuid(payload.tenant_id)
+      ? payload.tenant_id
+      : (authCheck.user?.tenantId || (await resolveEffectiveTenantId(payload.tenant_id)))) || payload.tenant_id
+
+    // Obtener detalles de la cancha verificando pertenencia al club (anti-IDOR)
     const { data: court, error: courtErr } = await supabase
       .from('courts')
       .select('id, sport, slot_duration_minutes')
       .eq('id', payload.court_id)
+      .eq('tenant_id', effectiveTenantId)
       .single()
 
     if (courtErr || !court) {
-      return { success: false, error: 'Cancha no encontrada o inactiva' }
+      return { success: false, error: 'Cancha no encontrada o no pertenece a este club' }
     }
-
-    const effectiveTenantId = (isValidUuid(payload.tenant_id)
-      ? payload.tenant_id
-      : (authCheck.user?.tenantId || (await resolveEffectiveTenantId(payload.tenant_id)))) || payload.tenant_id
 
     const validStaffId = isValidUuid(authCheck.user?.id) ? authCheck.user?.id : null
 
@@ -1365,7 +1416,7 @@ export async function cancelBooking(params: {
 
     // Reintegrar automáticamente saldo a favor si la reserva utilizó créditos de billetera virtual
     if (booking?.tenant_id) {
-      void refundWalletCreditForBooking(booking.tenant_id, params.booking_id)
+      void refundWalletCreditForBookingInternal(booking.tenant_id, params.booking_id)
     }
 
     // Liberar candados de Redis / memoria incondicionalmente para habilitar reclamos inmediatos
@@ -1605,7 +1656,7 @@ export async function confirmBookingDeposit(bookingId: string): Promise<{
     } | undefined
 
     try {
-      waResult = await sendAutomatedBookingConfirmation(bookingId)
+      waResult = await sendAutomatedBookingConfirmationInternal(bookingId)
     } catch (waErr) {
       console.warn('[confirmBookingDeposit] WhatsApp bot dispatch warning:', waErr)
     }
@@ -2314,6 +2365,15 @@ export async function cancelBookingByPlayer(
   playerIdentifier: string
 ): Promise<{ success: boolean; message?: string; error?: string }> {
   try {
+    const clientIp = await getClientIpFromHeaders()
+    const rateCheck = await checkRateLimit(`cancel-player:${clientIp}`, 10, 60)
+    if (!rateCheck.success) {
+      return {
+        success: false,
+        error: 'Demasiados intentos de cancelación en poco tiempo. Esperá un minuto e intentá nuevamente.',
+      }
+    }
+
     const cleanId = (bookingId || '').trim()
     const cleanPlayer = (playerIdentifier || '').trim().toLowerCase()
 
@@ -2441,7 +2501,7 @@ export async function cancelBookingByPlayer(
 
     // Reintegrar automáticamente saldo a favor si la reserva utilizó créditos de billetera virtual
     if (booking?.tenant_id) {
-      void refundWalletCreditForBooking(booking.tenant_id, cleanId)
+      void refundWalletCreditForBookingInternal(booking.tenant_id, cleanId)
     }
 
     // Liberar candados de Redis / memoria incondicionalmente para habilitar reclamos inmediatos
@@ -2671,44 +2731,45 @@ export async function recordPlayerSplitPayment(payload: {
 
     const supabase = await createServiceClient()
 
-    // 1. Verificar existencia de la reserva
-    let { data: booking } = await supabase
+    // 1. Verificar existencia de la reserva y autorización del operador del club
+    if (!isValidUuid(bookingId)) {
+      return { success: false, error: 'Identificador de reserva inválido' }
+    }
+
+    const { data: booking } = await supabase
       .from('bookings')
-      .select('id, tenant_id, total_amount_ars, deposit_amount_ars, internal_notes')
+      .select('id, tenant_id, price_total_cents, deposit_cents, staff_notes')
       .eq('id', bookingId)
       .maybeSingle()
 
-    // Si no está con ID exacto (o es simulación), buscar por match
     if (!booking) {
-      const { data: bMatch } = await supabase
-        .from('bookings')
-        .select('id, tenant_id, total_amount_ars, deposit_amount_ars, internal_notes')
-        .ilike('id', `%${bookingId}%`)
-        .maybeSingle()
-      booking = bMatch
+      return { success: false, error: 'Reserva no encontrada' }
     }
 
-    if (booking) {
-      const cleanTenantId = booking.tenant_id
-      const splitNote = `Split payment - Jugador: ${playerName.trim()} (${playerPhone?.trim() || 'Sin tel'})${referenceNumber ? ` [Ref: ${referenceNumber}]` : ''}`
-
-      // Registrar pago
-      await supabase.from('booking_payments').insert({
-        tenant_id: cleanTenantId,
-        booking_id: booking.id,
-        amount_ars: amountArs,
-        payment_method: paymentMethod,
-        payment_date: getArgentinaTodayIso(),
-        registered_at: new Date().toISOString(),
-        notes: splitNote,
-        reference_number: referenceNumber || null,
-      })
-
-      // Actualizar notas internas de la reserva
-      const existingNotes = booking.internal_notes || ''
-      const updatedNotes = `${existingNotes}\n[Pago Amigo]: ${playerName.trim()} $${amountArs} (${paymentMethod})`.trim()
-      await supabase.from('bookings').update({ internal_notes: updatedNotes }).eq('id', booking.id)
+    const auth = await assertTenantMember(booking.tenant_id)
+    if (!auth.authorized) {
+      return { success: false, error: auth.error || 'Requiere autenticación del operador del club para registrar pagos parciales' }
     }
+
+    const cleanTenantId = booking.tenant_id
+    const splitNote = `Split payment - Jugador: ${playerName.trim()} (${playerPhone?.trim() || 'Sin tel'})${referenceNumber ? ` [Ref: ${referenceNumber}]` : ''}`
+
+    // Registrar pago
+    await supabase.from('booking_payments').insert({
+      tenant_id: cleanTenantId,
+      booking_id: booking.id,
+      amount_ars: amountArs,
+      amount_cents: Math.round(amountArs * 100),
+      payment_method: paymentMethod,
+      payment_date: getArgentinaTodayIso(),
+      registered_at: new Date().toISOString(),
+      notes: splitNote,
+    })
+
+    // Actualizar notas internas de la reserva
+    const existingNotes = booking.staff_notes || ''
+    const updatedNotes = `${existingNotes}\n[Pago Amigo]: ${playerName.trim()} $${amountArs} (${paymentMethod})`.trim()
+    await supabase.from('bookings').update({ staff_notes: updatedNotes }).eq('id', booking.id)
 
     revalidatePath(`/partido/${bookingId}`)
     revalidatePath(`/reserva/${bookingId}/confirmado`)

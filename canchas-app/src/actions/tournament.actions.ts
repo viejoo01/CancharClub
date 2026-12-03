@@ -10,6 +10,8 @@ import { assertTenantMember } from '@/lib/auth-security'
 import { sanitizeText } from '@/lib/sanitize'
 import { MercadoPagoConfig, Preference } from 'mercadopago'
 import { sendWhatsAppMessage } from '@/lib/whatsapp'
+import { getOrRefreshTenantMpToken } from '@/lib/mercadopago/oauth.server'
+import { decryptSecretToken } from '@/lib/crypto/token-cipher.server'
 import type { 
   Tournament, 
   TournamentCategory, 
@@ -30,7 +32,7 @@ export interface TournamentWithDetails extends Tournament {
 const tournamentsCache = new Map<string, { data: Tournament[]; expiresAt: number }>()
 const tournamentDetailsCache = new Map<string, { data: TournamentWithDetails; expiresAt: number }>()
 
-export async function invalidateTournamentCache(tenantId?: string | null, tournamentId?: string | null) {
+async function invalidateTournamentCache(tenantId?: string | null, tournamentId?: string | null) {
   if (tenantId) tournamentsCache.delete(tenantId)
   else tournamentsCache.clear()
 
@@ -42,6 +44,9 @@ export async function invalidateTournamentCache(tenantId?: string | null, tourna
 export async function getTournaments(tenantId: string): Promise<Tournament[]> {
   try {
     if (!tenantId) return []
+
+    const auth = await assertTenantMember(tenantId)
+    if (!auth.authorized) return []
 
     const cached = tournamentsCache.get(tenantId)
     if (cached && cached.expiresAt > Date.now()) {
@@ -77,6 +82,10 @@ function sanitizeTournamentDetails(
     ...tour,
     categories: tour.categories.map((cat) => ({
       ...cat,
+      teams: (cat.teams || []).map((t) => ({
+        ...t,
+        phone: t.phone ? `${t.phone.slice(0, 4)}****${t.phone.slice(-2)}` : '',
+      })),
       waitlists: (cat.waitlists || []).map((w) => ({
         ...w,
         phone: w.phone ? `${w.phone.slice(0, 4)}****${w.phone.slice(-2)}` : '',
@@ -333,6 +342,17 @@ export async function deleteTournament(
 
     const supabase = await createServiceClient()
 
+    const { data: tourCheck } = await supabase
+      .from('tournaments')
+      .select('id')
+      .eq('id', tournamentId)
+      .eq('tenant_id', tenantId)
+      .maybeSingle()
+
+    if (!tourCheck) {
+      return { success: false, error: 'Torneo no encontrado o sin permisos sobre este club' }
+    }
+
     // 1. Obtener categorías asociadas para asegurar limpieza limpia sin violaciones de FK
     const { data: categories } = await supabase
       .from('tournament_categories')
@@ -386,6 +406,18 @@ export async function addCategoryToTournament(payload: {
     }
 
     const supabase = await createServiceClient()
+
+    const { data: tourCheck } = await supabase
+      .from('tournaments')
+      .select('id')
+      .eq('id', payload.tournament_id)
+      .eq('tenant_id', payload.tenant_id)
+      .maybeSingle()
+
+    if (!tourCheck) {
+      return { success: false, error: 'Torneo no encontrado o sin permisos sobre este club' }
+    }
+
     const { data, error } = await supabase
       .from('tournament_categories')
       .insert({
@@ -423,6 +455,17 @@ export async function deleteTournamentCategory(
     }
 
     const supabase = await createServiceClient()
+
+    const { data: catCheck } = await supabase
+      .from('tournament_categories')
+      .select('id, tournament_id, tournament:tournaments(tenant_id)')
+      .eq('id', categoryId)
+      .maybeSingle()
+
+    const catTourObj = catCheck?.tournament as unknown as { tenant_id?: string } | null
+    if (!catCheck || catTourObj?.tenant_id !== tenantId) {
+      return { success: false, error: 'Categoría no encontrada o sin permisos sobre este club' }
+    }
 
     // Limpieza de dependencias de la categoría
     await Promise.all([
@@ -1147,8 +1190,9 @@ export async function updateMatchScore(payload: {
     const catObj = currentMatch.category as unknown as { tournament_id?: string; tournament?: { tenant_id?: string } } | null
     const resourceTenantId = catObj?.tournament?.tenant_id
     const tournamentId = catObj?.tournament_id
+    const verifiedCategoryId = currentMatch.category_id
 
-    if (!resourceTenantId) {
+    if (!resourceTenantId || !verifiedCategoryId) {
       return { success: false, error: 'Club o torneo no encontrado' }
     }
 
@@ -1179,7 +1223,7 @@ export async function updateMatchScore(payload: {
         await supabase
           .from('tournament_matches')
           .update(isTeamA ? { team_a_id: winnerId } : { team_b_id: winnerId })
-          .eq('category_id', payload.categoryId)
+          .eq('category_id', verifiedCategoryId)
           .eq('round', 'OCTAVOS')
           .eq('match_number', targetOctavosMatch)
       } else if (currentMatch.round === 'OCTAVOS') {
@@ -1189,7 +1233,7 @@ export async function updateMatchScore(payload: {
         await supabase
           .from('tournament_matches')
           .update(isTeamA ? { team_a_id: winnerId } : { team_b_id: winnerId })
-          .eq('category_id', payload.categoryId)
+          .eq('category_id', verifiedCategoryId)
           .eq('round', 'CUARTOS')
           .eq('match_number', targetCuartosMatch)
       } else if (currentMatch.round === 'CUARTOS') {
@@ -1199,7 +1243,7 @@ export async function updateMatchScore(payload: {
         await supabase
           .from('tournament_matches')
           .update(isTeamA ? { team_a_id: winnerId } : { team_b_id: winnerId })
-          .eq('category_id', payload.categoryId)
+          .eq('category_id', verifiedCategoryId)
           .eq('round', 'SEMIFINAL')
           .eq('match_number', targetSemisMatch)
       } else if (currentMatch.round === 'SEMIFINAL') {
@@ -1209,14 +1253,14 @@ export async function updateMatchScore(payload: {
           await supabase
             .from('tournament_matches')
             .update({ team_a_id: winnerId })
-            .eq('category_id', payload.categoryId)
+            .eq('category_id', verifiedCategoryId)
             .eq('round', 'FINAL')
             .eq('match_number', 1)
         } else if (currentMatch.match_number === 2) {
           await supabase
             .from('tournament_matches')
             .update({ team_b_id: winnerId })
-            .eq('category_id', payload.categoryId)
+            .eq('category_id', verifiedCategoryId)
             .eq('round', 'FINAL')
             .eq('match_number', 1)
         }
@@ -1598,7 +1642,10 @@ export async function getPublicTournaments(): Promise<TournamentWithDetails[]> {
             ])
             return {
               ...cat,
-              teams: (teams as TournamentTeam[]) || [],
+              teams: ((teams as TournamentTeam[]) || []).map((t) => ({
+                ...t,
+                phone: t.phone ? `${t.phone.slice(0, 4)}****${t.phone.slice(-2)}` : '',
+              })),
               matches: (matches as TournamentMatch[]) || [],
             }
           })
@@ -1663,7 +1710,10 @@ export async function createTournamentRegistrationPaymentPreference(teamId: stri
     }
 
     const tenantObj = catObj?.tournament?.tenant
-    const mpToken = tenantObj?.mp_access_token || ''
+    const mpToken =
+      (tenantObj?.id ? await getOrRefreshTenantMpToken(tenantObj.id) : null) ||
+      decryptSecretToken(tenantObj?.mp_access_token) ||
+      ''
     if (!mpToken || mpToken.length < 10) {
       return { 
         success: false, 
@@ -1914,11 +1964,13 @@ export async function promoteWaitlistEntryToTeam(waitlistId: string): Promise<{
     const catObj = entry.category as unknown as { id?: string; tournament?: { tenant_id?: string } } | null
     const tenantId = entry.tenant_id || catObj?.tournament?.tenant_id
 
-    if (tenantId) {
-      const auth = await assertTenantMember(tenantId)
-      if (!auth.authorized) {
-        return { success: false, error: auth.error || 'No tienes permisos para gestionar la lista de espera de este torneo' }
-      }
+    if (!tenantId) {
+      return { success: false, error: 'Club o torneo no encontrado' }
+    }
+
+    const auth = await assertTenantMember(tenantId)
+    if (!auth.authorized) {
+      return { success: false, error: auth.error || 'No tienes permisos para gestionar la lista de espera de este torneo' }
     }
 
     // Inscribir oficialmente

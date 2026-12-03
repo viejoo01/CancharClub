@@ -21,8 +21,8 @@ const nextConfig: NextConfig = {
   async headers() {
     return [
       {
-        // Rutas privadas/dinamicas: nunca cachear en CDN ni browser
-        source: '/(dashboard|superadmin|api)/:path*',
+        // Rutas privadas/autenticadas/dinamicas: nunca cachear en CDN ni browser
+        source: '/(dashboard|superadmin|api|login|registro|auth|onboarding|billing|mis-reservas|reserva|partido|app|totem)/:path*',
         headers: [
           {
             key: 'Cache-Control',
@@ -39,8 +39,22 @@ const nextConfig: NextConfig = {
         ],
       },
       {
+        // Service Worker: siempre revalidar para actualizar clientes PWA sin demoras
+        source: '/sw.js',
+        headers: [
+          {
+            key: 'Cache-Control',
+            value: 'no-cache, no-store, must-revalidate',
+          },
+          {
+            key: 'Service-Worker-Allowed',
+            value: '/',
+          },
+        ],
+      },
+      {
         // Landing y paginas publicas: permitir cache en Edge CDN de Cloudflare (s-maxage) mitigando CPU limit 1102
-        source: '/((?!dashboard|superadmin|api|_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)',
+        source: '/((?!dashboard|superadmin|api|login|registro|auth|onboarding|billing|mis-reservas|reserva|partido|app|totem|sw\\.js|manifest\\.json|_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)',
         headers: [
           {
             key: 'Cache-Control',

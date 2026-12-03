@@ -146,7 +146,6 @@ export function PlanActivationModal({
     try {
       const activeTenant = tenantId || undefined
 
-      // Intentar tokenización directa en el navegador vía SDK v2 de Mercado Pago (PCI-DSS SAQ A-EP)
       const tokenRes = await tokenizeCardWithMercadoPagoClient({
         cardNumber: rawNum,
         cardholderName: cardHolder.trim().toUpperCase(),
@@ -155,26 +154,22 @@ export function PlanActivationModal({
         identificationNumber: cardDni,
       })
 
-      const payload = tokenRes.success && tokenRes.token
-        ? {
-            tenantId: activeTenant,
-            cardTokenId: tokenRes.token,
-            cardBrand: detected.brand,
-            cardLast4: rawNum.slice(-4),
-            cardHolder: cardHolder.trim().toUpperCase(),
-            cardExpiry,
-            cardDni,
-          }
-        : {
-            tenantId: activeTenant,
-            cardNumber: rawNum,
-            cardHolder: cardHolder.trim().toUpperCase(),
-            cardExpiry,
-            cardCvv,
-            cardDni,
-          }
+      if (!tokenRes.success || !tokenRes.token) {
+        toast.error('No se pudo tokenizar la tarjeta de forma segura', {
+          description: tokenRes.error || 'Verificá tu conexión y volvé a intentarlo.',
+        })
+        return
+      }
 
-      const res = await validateAndRegisterCardWithMercadoPago(payload)
+      const res = await validateAndRegisterCardWithMercadoPago({
+        tenantId: activeTenant,
+        cardTokenId: tokenRes.token,
+        cardBrand: detected.brand,
+        cardLast4: rawNum.slice(-4),
+        cardHolder: cardHolder.trim().toUpperCase(),
+        cardExpiry,
+        cardDni,
+      })
 
       if (res.success) {
         const brand = ('cardBrand' in res && res.cardBrand) ? res.cardBrand : detected.brand
@@ -414,7 +409,7 @@ export function PlanActivationModal({
         </form>
 
         {/* Script oficial de Mercado Pago SDK v2 para tokenización PCI-DSS */}
-        <Script src="https://sdk.mercadopago.com/js/v2" strategy="lazyOnload" />
+        <Script src="https://sdk.mercadopago.com/js/v2" strategy="afterInteractive" />
       </DialogContent>
     </Dialog>
   )

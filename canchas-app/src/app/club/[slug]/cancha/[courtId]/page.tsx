@@ -64,17 +64,37 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     const city = club?.city || 'Argentina'
 
     // Buscar la cancha por id o nombre
-    let courtQuery = supabase
-      .from('courts')
-      .select('id, name, sport, surface, slot_duration_minutes, has_lights, is_indoor, image_url')
-      .eq('is_active', true)
+    const isCourtUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(courtId)
+    const safeCourtName = courtId.replace(/[,().%*\\]/g, '').trim()
 
-    if (club?.id) {
-      courtQuery = courtQuery.eq('tenant_id', club.id)
+    let court: {
+      id: string
+      name: string | null
+      sport: string | null
+      surface: string | null
+      slot_duration_minutes: number | null
+      has_lights: boolean | null
+      is_indoor: boolean | null
+      image_url: string | null
+    } | null = null
+
+    if (isCourtUuid || safeCourtName) {
+      let courtQuery = supabase
+        .from('courts')
+        .select('id, name, sport, surface, slot_duration_minutes, has_lights, is_indoor, image_url')
+        .eq('is_active', true)
+
+      if (club?.id) {
+        courtQuery = courtQuery.eq('tenant_id', club.id)
+      }
+
+      courtQuery = isCourtUuid
+        ? courtQuery.eq('id', courtId)
+        : courtQuery.ilike('name', `%${safeCourtName}%`)
+
+      const { data: foundCourt } = await courtQuery.maybeSingle()
+      court = foundCourt
     }
-
-    courtQuery = courtQuery.or(`id.eq.${courtId},name.ilike.%${courtId}%`)
-    const { data: court } = await courtQuery.maybeSingle()
 
     const courtName = court?.name || 'Cancha Deportiva'
     const sportLabel = formatSportName(court?.sport)
@@ -163,12 +183,23 @@ export default async function CourtSharePage({ params }: Props) {
   }
 
   // Buscar cancha
-  const { data: court } = await supabase
+  const isCourtUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(courtId)
+  const safeCourtName = courtId.replace(/[,().%*\\]/g, '').trim()
+
+  let courtDetailQuery = supabase
     .from('courts')
     .select('id, name, sport, surface, slot_duration_minutes, has_lights, is_indoor, image_url')
     .eq('tenant_id', club.id)
-    .or(`id.eq.${courtId},name.ilike.%${courtId}%`)
-    .maybeSingle()
+
+  if (isCourtUuid) {
+    courtDetailQuery = courtDetailQuery.eq('id', courtId)
+  } else if (safeCourtName) {
+    courtDetailQuery = courtDetailQuery.ilike('name', `%${safeCourtName}%`)
+  } else {
+    notFound()
+  }
+
+  const { data: court } = await courtDetailQuery.maybeSingle()
 
   if (!court) {
     notFound()

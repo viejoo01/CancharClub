@@ -1,7 +1,7 @@
 import type { MetadataRoute } from 'next'
 
 export default function robots(): MetadataRoute.Robots {
-  const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://cancharclub.com.ar'
+  const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://www.cancharclub.com.ar'
 
   return {
     rules: [
@@ -13,7 +13,9 @@ export default function robots(): MetadataRoute.Robots {
           '/club/',
           '/torneo/',
           '/partido/',
-          '/mis-reservas',
+          '/terminos',
+          '/privacidad',
+          '/arrepentimiento',
           '/api/availability',
           '/llms.txt',
         ],
@@ -23,6 +25,11 @@ export default function robots(): MetadataRoute.Robots {
           '/auth/',
           '/onboarding/',
           '/billing/',
+          '/mis-reservas',
+          '/reserva/',
+          '/totem/',
+          '/login',
+          '/registro',
           '/api/',
           '/_next/',
         ],
@@ -36,12 +43,22 @@ export default function robots(): MetadataRoute.Robots {
           '/club/',
           '/torneo/',
           '/partido/',
+          '/terminos',
+          '/privacidad',
+          '/arrepentimiento',
           '/llms.txt',
         ],
         disallow: [
           '/dashboard/',
           '/superadmin/',
           '/auth/',
+          '/onboarding/',
+          '/billing/',
+          '/mis-reservas',
+          '/reserva/',
+          '/totem/',
+          '/login',
+          '/registro',
           '/api/',
         ],
       },

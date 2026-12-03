@@ -187,11 +187,6 @@ export async function registerClubStrictAction(
       user_metadata: {
         full_name: data.clubName,
         phone: data.phone || undefined,
-        assigned_password: data.password,
-        initial_password: data.password,
-      },
-      app_metadata: {
-        assigned_password: data.password,
       },
     })
 
@@ -205,40 +200,12 @@ export async function registerClubStrictAction(
         userError.status === 422
 
       if (isAlreadyExists) {
-        // Verificar si el usuario ya está asociado a un tenant activo
-        const { data: existingProfile } = await serviceClient
-          .from('profiles')
-          .select('id, tenant_id')
-          .ilike('email', effectiveEmail)
-          .maybeSingle()
-
-        if (existingProfile?.tenant_id) {
-          return {
-            success: false,
-            error: `El usuario "${effectiveEmail}" ya pertenece a un club activo. Utilizá otro correo para registrar una nueva sede.`,
-            fieldErrors: {
-              email: ['Usuario ya asociado a un club activo.'],
-            },
-          }
-        }
-
-        if (existingProfile?.id) {
-          userId = existingProfile.id
-          await serviceClient.auth.admin.updateUserById(existingProfile.id, {
-            password: data.password,
-            email_confirm: true,
-            user_metadata: {
-              full_name: data.clubName,
-              phone: data.phone || undefined,
-              assigned_password: data.password,
-              initial_password: data.password,
-            },
-          })
-        } else {
-          return {
-            success: false,
-            error: `El correo "${effectiveEmail}" ya se encuentra registrado en el sistema de autenticación.`,
-          }
+        return {
+          success: false,
+          error: `El correo "${effectiveEmail}" ya se encuentra registrado en el sistema. Iniciá sesión o recuperá tu contraseña.`,
+          fieldErrors: {
+            email: ['Correo ya registrado en el sistema.'],
+          },
         }
       } else {
         return {

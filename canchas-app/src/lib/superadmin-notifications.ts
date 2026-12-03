@@ -12,6 +12,7 @@ export type SuperadminEventType =
   | 'REVOCATION_REQUESTED'
   | 'REVOCATION_UNDONE'
   | 'SUBSCRIPTION_PAYMENT_RECORDED'
+  | 'WITHDRAWAL_REQUEST'
   | 'TEST_ALERT'
 
 export interface SuperadminAlertPayload {

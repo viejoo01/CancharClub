@@ -27,6 +27,7 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { formatARS, buildWhatsAppLink } from '@/lib/utils'
 import { CancharClubLogo, CancharClubIcon } from '@/components/shared/canchar-club-logo'
+import { siteConfig } from '@/config/site'
 import { toast } from 'sonner'
 
 // Modales cargados diferidos para optimización de Core Web Vitals
@@ -944,12 +945,17 @@ export default function HomePage() {
       <footer className="w-full border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#070b14] py-8 text-xs text-slate-500 dark:text-slate-400 transition-colors">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-center sm:text-left">
           
-          <div className="flex items-center gap-3">
-            <CancharClubIcon className="w-6 h-6" />
-            <p>© 2026 CancharClub. El software deportivo de Argentina.</p>
+          <div className="space-y-1">
+            <div className="flex items-center justify-center sm:justify-start gap-3">
+              <CancharClubIcon className="w-6 h-6" />
+              <p>© 2026 CancharClub. El software deportivo de Argentina.</p>
+            </div>
+            <p className="text-[11px] text-slate-400 dark:text-slate-500">
+              {siteConfig.legal.companyName} • CUIT: {siteConfig.legal.cuit} • {siteConfig.legal.jurisdiction}
+            </p>
           </div>
 
-          <div className="flex items-center gap-4 text-xs font-semibold">
+          <div className="flex flex-wrap items-center justify-center gap-4 text-xs font-semibold">
             <Link href="/torneo" className="hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors">
               Torneos
             </Link>
@@ -968,6 +974,15 @@ export default function HomePage() {
             >
               Ingreso Socios
             </button>
+            <Link href="/terminos" className="hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors">
+              Términos
+            </Link>
+            <Link href="/privacidad" className="hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors">
+              Privacidad
+            </Link>
+            <Link href="/arrepentimiento" className="hover:text-amber-600 dark:hover:text-amber-400 transition-colors">
+              Botón de Arrepentimiento
+            </Link>
           </div>
         </div>
       </footer>

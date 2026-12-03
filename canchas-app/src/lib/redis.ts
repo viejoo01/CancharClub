@@ -33,6 +33,7 @@ const LOCK_TTL_MS = (parseInt(process.env.BOOKING_LOCK_TTL_SECONDS || '420')) * 
 
 // Registro de candados en memoria de proceso (previene colisiones simultáneas en el mismo servidor)
 const LOCAL_LOCKS = new Map<string, { bookingId: string; expiresAt: number }>()
+let hasLoggedMissingRedisInProd = false
 
 function cleanExpiredLocalLocks(): void {
   const now = Date.now()
@@ -94,8 +95,12 @@ export async function acquireBookingLock(
     return false
   }
 
-  // 2. Si no hay Redis configurado o es mock, el candado local ya garantiza exclusión
+  // 2. Si no hay Redis configurado o es mock, advertir una sola vez en producción
   if (!process.env.UPSTASH_REDIS_REST_URL || process.env.UPSTASH_REDIS_REST_URL.includes('mock-redis')) {
+    if (process.env.NODE_ENV === 'production' && !hasLoggedMissingRedisInProd) {
+      hasLoggedMissingRedisInProd = true
+      console.error('[Redis] ADVERTENCIA CRÍTICA: UPSTASH_REDIS_REST_URL/TOKEN no configurados en producción. El bloqueo de turnos opera solo en memoria local.')
+    }
     return true
   }
 
@@ -141,14 +146,60 @@ export async function releaseBookingLock(
       end
     `
     const result = await redis.eval(script, [lockKey], [bookingId])
-    if (result === 0) {
-      // Fallback seguro: si el valor cambió o expiró parcialmente, forzar borrado del lock
-      await redis.del(lockKey)
-    }
-    return true
+    return result === 1 || result === '1'
   } catch (err) {
     console.warn('[Redis] Fallback release:', err)
     return true
+  }
+}
+
+/**
+ * Adquiere un mutex distribuido genérico en Redis con token de propiedad único.
+ * Si Redis no está configurado (entorno local), retorna true para permitir el mutex en memoria.
+ */
+export async function acquireDistributedLock(
+  lockKey: string,
+  ownerToken: string,
+  ttlMs = 15_000
+): Promise<boolean> {
+  if (!isRedisConfigured()) {
+    return true
+  }
+  try {
+    const result = await redis.set(lockKey, ownerToken, {
+      nx: true,
+      px: ttlMs,
+    })
+    return result === 'OK'
+  } catch (err) {
+    console.warn('[Redis] Error acquiring distributed lock:', err)
+    return false
+  }
+}
+
+/**
+ * Libera un mutex distribuido únicamente si el propietario coincide (check-then-delete Lua).
+ */
+export async function releaseDistributedLock(
+  lockKey: string,
+  ownerToken: string
+): Promise<boolean> {
+  if (!isRedisConfigured()) {
+    return true
+  }
+  try {
+    const script = `
+      if redis.call("GET", KEYS[1]) == ARGV[1] then
+        return redis.call("DEL", KEYS[1])
+      else
+        return 0
+      end
+    `
+    const result = await redis.eval(script, [lockKey], [ownerToken])
+    return result === 1 || result === '1'
+  } catch (err) {
+    console.warn('[Redis] Error releasing distributed lock:', err)
+    return false
   }
 }
 

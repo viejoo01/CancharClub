@@ -1,14 +1,24 @@
 import { createClient } from '@supabase/supabase-js'
 
-const supabase = createClient(
-  'https://nmihhlzbpjonmjsmmred.supabase.co',
-  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5taWhobHpicGpvbm1qc21tcmVkIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc4OTA1NTgxNiwiZXhwIjoyMTA0NjMxODE2fQ.jxxHGbQU0_e7oEr8agjb3uzW8MHhyVd5kac8ctVsHCA'
-)
+const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
+const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY
 
-const superAdminIds = [
-  '4c99cd23-4c21-435c-ac2c-bb42b6f9421f',
-  'bc3c7f12-4d3b-4bc1-9819-50ac3b14d725'
-]
+if (!supabaseUrl || !serviceRoleKey) {
+  console.error('ERROR: Faltan NEXT_PUBLIC_SUPABASE_URL o SUPABASE_SERVICE_ROLE_KEY en el entorno.')
+  process.exit(1)
+}
+
+if (process.env.NODE_ENV === 'production' || !process.argv.includes('--confirm-wipe')) {
+  console.error('ERROR: Este script borra toda la base de datos. Solo puede ejecutarse fuera de producción con --confirm-wipe.')
+  process.exit(1)
+}
+
+const supabase = createClient(supabaseUrl, serviceRoleKey)
+
+const superAdminIds = (process.env.SUPERADMIN_USER_IDS || '')
+  .split(',')
+  .map((id) => id.trim())
+  .filter(Boolean)
 
 async function main() {
   console.log('\n=== LIMPIEZA TOTAL Y PROFUNDA DE LA BASE DE DATOS ===\n')

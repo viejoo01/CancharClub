@@ -77,9 +77,20 @@ export async function GET(req: NextRequest) {
               .eq('is_active', true)
 
             if (courtId) {
-              courtQuery = courtQuery.or(`id.eq.${courtId},name.ilike.%${courtId}%`)
+              const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(courtId)
+              if (isUuid) {
+                courtQuery = courtQuery.eq('id', courtId)
+              } else {
+                const safeName = courtId.replace(/[,().%*\\]/g, '').trim()
+                courtQuery = safeName
+                  ? courtQuery.ilike('name', `%${safeName}%`)
+                  : courtQuery.eq('id', '00000000-0000-0000-0000-000000000000')
+              }
             } else if (explicitCourtName) {
-              courtQuery = courtQuery.ilike('name', `%${explicitCourtName}%`)
+              const safeExplicit = explicitCourtName.replace(/[,().%*\\]/g, '').trim()
+              if (safeExplicit) {
+                courtQuery = courtQuery.ilike('name', `%${safeExplicit}%`)
+              }
             }
 
             const { data: courtData } = await courtQuery.maybeSingle()

@@ -740,13 +740,21 @@ export default function SumarClubLandingPage() {
         </div>
 
         {/* Enlace inferior centrado: ← Volver al inicio */}
-        <div className="py-8 text-center space-y-2">
-          <Link
-            href="/"
-            className="text-xs sm:text-sm text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 font-medium transition-colors"
-          >
-            ← Volver al inicio
-          </Link>
+        <div className="py-8 text-center space-y-3">
+          <div className="flex flex-wrap items-center justify-center gap-4 text-xs font-semibold text-slate-500 dark:text-slate-400">
+            <Link href="/" className="hover:text-slate-800 dark:hover:text-slate-200 transition-colors">
+              ← Volver al inicio
+            </Link>
+            <Link href="/terminos" className="hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors">
+              Términos y Condiciones
+            </Link>
+            <Link href="/privacidad" className="hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors">
+              Privacidad
+            </Link>
+            <Link href="/arrepentimiento" className="hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors">
+              Botón de Arrepentimiento
+            </Link>
+          </div>
           <p className="text-xs text-slate-500">
             © 2026 CancharClub. Todos los derechos reservados.
           </p>

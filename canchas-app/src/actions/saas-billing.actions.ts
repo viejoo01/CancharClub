@@ -13,14 +13,11 @@ import {
 } from '@/lib/saas-pricing'
 import { revalidatePath } from 'next/cache'
 import { cookies } from 'next/headers'
-import { MercadoPagoConfig, Preference, PreApproval, CardToken, PaymentRefund } from 'mercadopago'
+import { MercadoPagoConfig, Preference, PreApproval } from 'mercadopago'
 import type { TenantSubscriptionStatus, TenantInvoice, AutoDebitAlert } from '@/types/database'
-import { formatAutoDebitAlertDate, getArgentinaTodayIso } from '@/lib/utils'
+import { getArgentinaTodayIso } from '@/lib/utils'
 import {
-  isValidLuhn,
-  detectCardBrand,
   isValidExpiry,
-  isValidCvv,
   isValidDni,
   isValidCardholder,
   mapMpRejectionDetail,
@@ -29,6 +26,19 @@ import {
 import { getPlanByCourtsCount, SAAS_PLANS, getHigherPlan, type SaaSPlanDefinition, type SaaSPlanId } from '@/config/saas-plans'
 import { assertSuperadmin, assertTenantAdmin, assertTenantMember, resolveEffectiveTenantId, getCurrentUserProfile } from '@/lib/auth-security'
 import { sendSuperadminAlert } from '@/lib/superadmin-notifications'
+import {
+  calculateFirstBillingDate,
+  getClubBillingSummaryInternal,
+  getTenantDunningDetailsInternal,
+  getClubReactivationDetailsInternal,
+  applyReactivationPaymentInternal,
+  recordAutoDebitAlertInternal,
+  setupMonthlySubscriptionPreapprovalInternal,
+  confirmAndActivateSubscriptionWithCardInternal,
+  confirmCardSetupFromMercadoPagoPaymentInternal,
+  confirmPreapprovalSubscriptionFromMercadoPagoInternal,
+  executeTenantAutoDebit,
+} from '@/lib/billing/saas-billing-internal.server'
 
 export interface ClubBillingOverviewItem {
   tenantId: string
@@ -76,11 +86,6 @@ export interface ClubPlanDetails {
 
 const planDetailsCache = new Map<string, { data: ClubPlanDetails; expiresAt: number }>()
 
-export async function invalidatePlanDetailsCache(tenantId?: string | null) {
-  if (tenantId) planDetailsCache.delete(tenantId)
-  else planDetailsCache.clear()
-}
-
 /**
  * Obtiene los detalles completos y oficiales del plan SaaS del club actualmente autenticado.
  * Garantiza que siempre muestre el nombre del club registrado y el plan asignado por el Superadmin.
@@ -88,13 +93,14 @@ export async function invalidatePlanDetailsCache(tenantId?: string | null) {
 export async function getClubPlanDetails(tenantIdParam?: string): Promise<ClubPlanDetails> {
   const serviceClient = await createServiceClient()
   const cookieStore = await cookies()
+  const isProd = process.env.NODE_ENV === 'production'
 
-  const cookieTenantName = cookieStore.get('demo_tenant_name')?.value
-  const cookieTenantSlug = cookieStore.get('demo_tenant_slug')?.value
-  const cookieStatus = cookieStore.get('demo_subscription_status')?.value as TenantSubscriptionStatus | undefined
-  const cookiePlanId = cookieStore.get('demo_plan_id')?.value as SaaSPlanId | undefined
+  const cookieTenantName = !isProd ? cookieStore.get('demo_tenant_name')?.value : undefined
+  const cookieTenantSlug = !isProd ? cookieStore.get('demo_tenant_slug')?.value : undefined
+  const cookieStatus = !isProd ? (cookieStore.get('demo_subscription_status')?.value as TenantSubscriptionStatus | undefined) : undefined
+  const cookiePlanId = !isProd ? (cookieStore.get('demo_plan_id')?.value as SaaSPlanId | undefined) : undefined
 
-  // 0. Resolver targetTenantId con máxima tolerancia y seguridad
+  // 0. Resolver targetTenantId estrictamente mediante sesión autenticada y membresía verificada
   let targetTenantId = await resolveEffectiveTenantId(tenantIdParam)
   if (targetTenantId) {
     const auth = await assertTenantMember(targetTenantId)
@@ -107,22 +113,6 @@ export async function getClubPlanDetails(tenantIdParam?: string): Promise<ClubPl
     const cached = planDetailsCache.get(targetTenantId)
     if (cached && cached.expiresAt > Date.now()) {
       return cached.data
-    }
-  }
-
-  // 0.1 Si el usuario llega desde una pasarela externa (Mercado Pago) donde la sesión de Supabase Auth
-  // no viajó en la petición GET, pero provee un tenantIdParam o cookie legítima de un club existente:
-  if (!targetTenantId) {
-    const candidateId = tenantIdParam || cookieStore.get('canchar_tenant_id')?.value || cookieStore.get('demo_tenant_id')?.value
-    if (candidateId && candidateId.trim() && !candidateId.startsWith('demo-') && candidateId !== '00000000-0000-0000-0000-000000000001') {
-      const { data: directTenant } = await serviceClient
-        .from('tenants')
-        .select('id, name, slug')
-        .eq('id', candidateId.trim())
-        .maybeSingle()
-      if (directTenant) {
-        targetTenantId = directTenant.id
-      }
     }
   }
 
@@ -427,30 +417,32 @@ export async function getClubPlanDetails(tenantIdParam?: string): Promise<ClubPl
     } catch {}
   }
 
-  const cookieHasCard = cookieStore.get('demo_has_card')?.value === 'true'
-  const cookieCardLast4 = cookieStore.get('demo_card_last4')?.value
-  const cookieCardBrand = cookieStore.get('demo_card_brand')?.value
-  const cookieCardHolder = cookieStore.get('demo_card_holder')?.value ? decodeURIComponent(cookieStore.get('demo_card_holder')!.value) : undefined
+  const isDevEnv = process.env.NODE_ENV !== 'production'
+  if (isDevEnv) {
+    const cookieHasCard = cookieStore.get('demo_has_card')?.value === 'true'
+    const cookieCardLast4 = cookieStore.get('demo_card_last4')?.value
+    const cookieCardBrand = cookieStore.get('demo_card_brand')?.value
+    const cookieCardHolder = cookieStore.get('demo_card_holder')?.value ? decodeURIComponent(cookieStore.get('demo_card_holder')!.value) : undefined
 
-  // Solo si realmente hay tarjeta en cookies o confirmada en DB
-  if (cookieHasCard && cookieCardLast4) {
-    hasAutoDebit = true
-    if (!cardInfo) {
-      cardInfo = {
-        last4: cookieCardLast4,
-        brand: cookieCardBrand || 'Tarjeta de Débito/Crédito',
-        holder: cookieCardHolder,
+    if (cookieHasCard && cookieCardLast4) {
+      hasAutoDebit = true
+      if (!cardInfo) {
+        cardInfo = {
+          last4: cookieCardLast4,
+          brand: cookieCardBrand || 'Tarjeta de Débito/Crédito',
+          holder: cookieCardHolder,
+        }
+      } else {
+        if (!cardInfo.last4 && cookieCardLast4) cardInfo.last4 = cookieCardLast4
+        if ((!cardInfo.brand || cardInfo.brand === 'Tarjeta') && cookieCardBrand) cardInfo.brand = cookieCardBrand
+        if (!cardInfo.holder && cookieCardHolder) cardInfo.holder = cookieCardHolder
       }
-    } else {
-      if (!cardInfo.last4 && cookieCardLast4) cardInfo.last4 = cookieCardLast4
-      if ((!cardInfo.brand || cardInfo.brand === 'Tarjeta') && cookieCardBrand) cardInfo.brand = cookieCardBrand
-      if (!cardInfo.holder && cookieCardHolder) cardInfo.holder = cookieCardHolder
     }
-  }
 
-  const cookieCancelAtPeriodEnd = cookieStore.get('demo_cancel_at_period_end')?.value === 'true'
-  if (cookieCancelAtPeriodEnd) {
-    cancelAtPeriodEnd = true
+    const cookieCancelAtPeriodEnd = cookieStore.get('demo_cancel_at_period_end')?.value === 'true'
+    if (cookieCancelAtPeriodEnd) {
+      cancelAtPeriodEnd = true
+    }
   }
 
   const lastUnpaidInvoice = invoices.find(inv => inv.status === 'UNPAID' || inv.status === 'DRAFT')
@@ -498,87 +490,11 @@ export async function getClubPlanDetails(tenantIdParam?: string): Promise<ClubPl
  * Obtiene el resumen de facturación SaaS de un club específico.
  */
 export async function getClubBillingSummary(tenantId: string) {
-  const serviceClient = await createServiceClient()
-
-  // 0. Obtener tenant para verificar plan fijado por Superadmin
-  const { data: tenant } = await serviceClient
-    .from('tenants')
-    .select('id, name, slug, base_slots_plan, subscription_status, created_at, description')
-    .eq('id', tenantId)
-    .maybeSingle()
-
-  // 1. Obtener canchas activas
-  const { data: courts } = await serviceClient
-    .from('courts')
-    .select('id, name, is_active')
-    .eq('tenant_id', tenantId)
-    .eq('is_active', true)
-
-  const realCourts = courts?.length || 0
-  let slotCourts = 0
-  if (tenant?.base_slots_plan) {
-    const b = Number(tenant.base_slots_plan)
-    slotCourts = b === 1 ? 1 : (b === 1.5 || b === 2) ? 2 : b <= 4 ? b : 5
+  const auth = await assertTenantMember(tenantId)
+  if (!auth.authorized) {
+    throw new Error(auth.error || 'No autorizado')
   }
-  const activeCourtsCount = Math.max(realCourts, slotCourts) || 2
-
-  // 2. Obtener la regla de precio con el valor más alto (siempre el mayor entre todas las tarifas)
-  const { data: priceRules } = await serviceClient
-    .from('price_rules')
-    .select('price_cents, is_active')
-    .eq('tenant_id', tenantId)
-
-  // Si hay reglas activas, se toma siempre el valor MÁXIMO absoluto
-  let highestPriceArs = 0
-  let hasPriceConfigured = false
-  if (priceRules && priceRules.length > 0) {
-    const activeRules = priceRules.filter(r => r.is_active !== false && Number(r.price_cents) > 0)
-    if (activeRules.length > 0) {
-      const maxCents = Math.max(...activeRules.map(r => Number(r.price_cents) || 0))
-      let cycleMaxCents = maxCents
-      if (tenant?.description) {
-        try {
-          const desc = JSON.parse(tenant.description)
-          const hwm = Number(desc.billing_cycle_max_price_cents) || 0
-          if (hwm > cycleMaxCents) cycleMaxCents = hwm
-        } catch {}
-      }
-      if (cycleMaxCents > 0) {
-        highestPriceArs = Math.round(cycleMaxCents / 100)
-        hasPriceConfigured = true
-      }
-    }
-  }
-
-  const pricing = calculateClubSaaSFee(activeCourtsCount, highestPriceArs, tenant?.created_at, null, hasPriceConfigured)
-
-  // 3. Obtener suscripción del mes corriente
-  const now = new Date()
-  const monthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
-
-  const { data: subscription } = await serviceClient
-    .from('saas_subscriptions')
-    .select('*')
-    .eq('tenant_id', tenantId)
-    .order('created_at', { ascending: false })
-    .limit(1)
-    .maybeSingle()
-
-  let status: 'AL_DIA' | 'PENDIENTE' | 'VENCIDO' = 'AL_DIA'
-  if (subscription) {
-    if (subscription.status === 'past_due') status = 'VENCIDO'
-    else if (subscription.status === 'trialing' || !subscription.paid_at) status = 'PENDIENTE'
-    else status = 'AL_DIA'
-  }
-
-  return {
-    tenantId,
-    pricing,
-    status,
-    currentMonth: monthStr,
-    nextDueDate: pricing.nextDueDate,
-    lastPayment: subscription?.paid_at || null,
-  }
+  return getClubBillingSummaryInternal(tenantId)
 }
 
 /**
@@ -787,77 +703,15 @@ export async function recordClubSubscriptionPayment(tenantId: string, notes?: st
  * Obtiene los detalles de deuda y estado Dunning del tenant actual o especificado.
  */
 export async function getTenantDunningDetails(tenantIdParam?: string) {
-  const serviceClient = await createServiceClient()
-  const cookieStore = await cookies()
-  const demoStatus = cookieStore.get('demo_subscription_status')?.value as TenantSubscriptionStatus | undefined
-
-  let defaultTenantId = await resolveEffectiveTenantId(tenantIdParam)
+  const defaultTenantId = await resolveEffectiveTenantId(tenantIdParam)
   if (!defaultTenantId) {
-    if (process.env.NODE_ENV !== 'production') {
-      defaultTenantId = tenantIdParam || cookieStore.get('canchar_tenant_id')?.value || '00000000-0000-0000-0000-000000000001'
-    } else {
-      defaultTenantId = '00000000-0000-0000-0000-000000000001'
-    }
+    throw new Error('Acceso no autorizado: sesión o club inválido.')
   }
-
-  // Consultar tenant y última factura pendiente
-  const { data: tenant } = await serviceClient
-    .from('tenants')
-    .select('id, name, slug, phone_whatsapp, subscription_status, base_slots_plan, minimum_floor_ars, current_balance, mp_preapproval_id, description')
-    .eq('id', defaultTenantId)
-    .maybeSingle()
-
-  const { data: invoice } = await serviceClient
-    .from('tenant_invoices')
-    .select('*')
-    .eq('tenant_id', defaultTenantId)
-    .in('status', ['UNPAID', 'DRAFT'])
-    .order('year', { ascending: false })
-    .order('month', { ascending: false })
-    .limit(1)
-    .maybeSingle()
-
-  // Calcular precio proporcional en caso de no haber factura generada aún
-  const summary = await getClubBillingSummary(defaultTenantId)
-  const now = new Date()
-  const currentMonth = now.getMonth() + 1
-  const currentYear = now.getFullYear()
-
-  let hasCard = Boolean(tenant?.mp_preapproval_id)
-  if (!hasCard && tenant?.description) {
-    try {
-      const meta = JSON.parse(tenant.description)
-      if (meta.card_linked) hasCard = true
-    } catch {}
+  const auth = await assertTenantMember(defaultTenantId)
+  if (!auth.authorized) {
+    throw new Error(auth.error || 'No autorizado')
   }
-
-  const effectiveStatus: TenantSubscriptionStatus = demoStatus || tenant?.subscription_status || 'LOCKED'
-  const debtAmountArs = invoice ? Number(invoice.amount) : summary.pricing.monthlyFeeArs
-  const dueDateCandidate = invoice?.due_date || summary.pricing.nextDueDate
-  const reactivation = calculateReactivationFee(debtAmountArs, dueDateCandidate, new Date(), undefined, { isLinkedCard: hasCard })
-
-  return {
-    tenantId: defaultTenantId,
-    tenantName: tenant?.name || 'Mi Club',
-    tenantSlug: tenant?.slug || 'mi-club',
-    phone: tenant?.phone_whatsapp || '',
-    status: effectiveStatus,
-    currentBalance: Number(tenant?.current_balance ?? debtAmountArs),
-    hasCard,
-    invoice: (invoice as TenantInvoice | null) || {
-      id: 'demo-inv-' + currentYear + '-' + currentMonth,
-      tenant_id: defaultTenantId,
-      month: currentMonth,
-      year: currentYear,
-      amount: debtAmountArs,
-      status: 'UNPAID',
-      mp_preference_id: null,
-      paid_at: null,
-      created_at: new Date().toISOString(),
-    },
-    pricing: summary.pricing,
-    reactivation,
-  }
+  return getTenantDunningDetailsInternal(defaultTenantId)
 }
 
 /**
@@ -1116,31 +970,10 @@ export async function updateTenantSubscriptionStatus(tenantId: string, newStatus
   return { success: true, newStatus }
 }
 
-/**
- * Calcula la fecha del primer cobro por débito automático:
- * Garantiza un período de 15 días de prueba gratuita.
- * Si el club cuenta con trial_ends_at, se programa el cobro para dicha fecha.
- * En caso contrario, se computan 15 días corridos a partir del momento de registro o actual.
- */
-function calculateFirstBillingDate(trialEndsAt?: string | null, createdAt?: string | null): Date {
-  const baseDate = trialEndsAt 
-    ? new Date(trialEndsAt) 
-    : createdAt 
-      ? new Date(new Date(createdAt).getTime() + 15 * 24 * 60 * 60 * 1000)
-      : new Date(Date.now() + 15 * 24 * 60 * 60 * 1000)
-
-  // Mercado Pago Preapproval requiere que start_date sea estrictamente en el futuro
-  if (baseDate <= new Date()) {
-    return new Date(Date.now() + 24 * 60 * 60 * 1000)
-  }
-
-  return baseDate
-}
-
 // ─── SUSCRIPCIÓN CON DÉBITO AUTOMÁTICO (Mercado Pago Preapproval - Mejora 3A) ──
 
-export async function setupMonthlySubscriptionPreapproval(
-  tenantId: string, 
+async function setupMonthlySubscriptionPreapproval(
+  tenantId: string,
   customBackUrl?: string,
   options?: { billingFrequency?: 'MONTHLY' | 'ANNUAL' }
 ) {
@@ -1153,254 +986,30 @@ export async function setupMonthlySubscriptionPreapproval(
     }
   }
 
-  const serviceClient = await createServiceClient()
-
-  // 1. Obtener datos del club
-  const { data: tenant } = await serviceClient
-    .from('tenants')
-    .select('name, slug, email, created_at, base_slots_plan, plan_id')
-    .eq('id', tenantId)
-    .maybeSingle()
-
-  const summary = await getClubBillingSummary(tenantId)
-  const isAnnual = options?.billingFrequency === 'ANNUAL'
-  const monthlyAmount = isAnnual ? summary.pricing.annualTotalFeeArs : summary.pricing.monthlyFeeArs
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://www.cancharclub.com.ar'
-
-  // Si aún no configuró tarifas en el panel (monthlyFeeArs === 0),
-  // calcular la cuota estimada según el plan y canchas (referencia estándar $30.000 por turno * multiplicador).
-  // Mercado Pago Preapproval MLA exige un monto mayor o igual a $15.00 ARS.
-  const estimatedSlotPrice = 30000
-  const multiplier = summary.pricing?.multiplier || 1.5
-  const baseMonthly = Math.round(multiplier * estimatedSlotPrice)
-  const fallbackFee = isAnnual ? baseMonthly * 10 : baseMonthly
-  const effectiveMonthlyAmount = Math.max(15, (monthlyAmount && monthlyAmount > 0) ? monthlyAmount : fallbackFee)
-  const frequency = isAnnual ? 12 : 1
-  const subReason = isAnnual ? 'CancharClub - Anual' : 'CancharClub'
-
-  const mpToken = process.env.MP_SUPERADMIN_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN
-
-  if (!mpToken || mpToken.startsWith('TEST-0000000000000000')) {
-    // Modo simulación seguro para desarrollo local sin credenciales:
-    // Activar inmediatamente el club para no dejarlo bloqueado en pantalla de onboarding
-    await confirmAndActivateSubscriptionWithCard(tenantId, undefined, {
-      verifiedGateway: 'PREAPPROVAL',
-      verificationId: 'simulated_dev_preapproval',
-    })
-    return {
-      success: true,
-      initPoint: null,
-      isSimulated: true,
-      monthlyAmount: effectiveMonthlyAmount,
-      billingFrequency: isAnnual ? 'ANNUAL' : 'MONTHLY',
-      tenantName: tenant?.name || 'Club Deportivo',
-      message: `Débito automático activado para ${tenant?.name || 'el club'} por ${effectiveMonthlyAmount} ARS (${isAnnual ? 'anual' : 'mensual'}).`
-    }
-  }
-
-  try {
-    const mpConfig = new MercadoPagoConfig({ accessToken: mpToken })
-    const preApprovalClient = new PreApproval(mpConfig)
-
-    // El email del pagador debe ser un correo válido registrado en Mercado Pago MLA
-    const payerEmail = (tenant?.email && tenant.email.includes('@') && !tenant.email.endsWith('@example.com'))
-      ? tenant.email
-      : 'cancharclub@gmail.com'
-
-    // Regla de Cobro: 15 días de prueba gratuita.
-    // El primer cobro se ejecuta al cumplirse los 15 días de prueba.
-    // Al registrar la tarjeta hoy en Mercado Pago se cobra $0.
-    const firstBillingDate = calculateFirstBillingDate(null, tenant?.created_at)
-    const startDate = firstBillingDate.toISOString()
-
-    let result
-    try {
-      result = await preApprovalClient.create({
-        body: {
-          reason: subReason,
-          external_reference: `saas_preapproval_${tenantId}`,
-          auto_recurring: {
-            frequency: frequency,
-            frequency_type: 'months',
-            transaction_amount: effectiveMonthlyAmount,
-            currency_id: 'ARS',
-            start_date: startDate,
-          },
-          back_url: customBackUrl || `${appUrl}/dashboard/plan?subscription_active=true`,
-          payer_email: payerEmail,
-          status: 'pending',
-        }
-      })
-    } catch (mpErr: unknown) {
-      const errStr = String((mpErr as Error)?.message || '')
-      // Si el correo del usuario no está vinculado a MLA o causa rechazo de site en MP,
-      // reintentar con el correo de fallback de la plataforma para permitir abrir la pasarela oficial
-      if (errStr.includes('different site') || errStr.includes('payer_email') || errStr.includes('payer')) {
-        console.warn('[setupMonthlySubscriptionPreapproval] Reintentando con email de fallback:', errStr)
-        result = await preApprovalClient.create({
-          body: {
-            reason: subReason,
-            external_reference: `saas_preapproval_${tenantId}`,
-            auto_recurring: {
-              frequency: frequency,
-              frequency_type: 'months',
-              transaction_amount: effectiveMonthlyAmount,
-              currency_id: 'ARS',
-              start_date: startDate,
-            },
-            back_url: customBackUrl || `${appUrl}/dashboard/plan?subscription_active=true`,
-            payer_email: 'cancharclub@gmail.com',
-            status: 'pending',
-          }
-        })
-      } else {
-        throw mpErr
-      }
-    }
-
-    if (!result?.init_point) {
-      throw new Error('Mercado Pago no retornó URL de inicio (init_point)')
-    }
-
-    if (result?.id) {
-      try {
-        const { data: currT } = await serviceClient.from('tenants').select('description').eq('id', tenantId).maybeSingle()
-        let currMeta: Record<string, unknown> = {}
-        if (currT?.description) {
-          try { currMeta = JSON.parse(currT.description) } catch {}
-        }
-        currMeta.mp_preapproval_id = result.id
-        currMeta.preapproval_id = result.id
-        await serviceClient.from('tenants').update({
-          mp_preapproval_id: result.id,
-          description: JSON.stringify(currMeta),
-        }).eq('id', tenantId)
-      } catch (saveErr) {
-        console.warn('No se pudo persistir preapprovalId preliminar:', saveErr)
-      }
-    }
-
-    return {
-      success: true,
-      initPoint: result.init_point,
-      preapprovalId: result.id,
-      isSimulated: false,
-      monthlyAmount: effectiveMonthlyAmount,
-    }
-  } catch (err: unknown) {
-    console.error('Error creating MP preapproval:', err)
-    const errorMsg = (err as Error)?.message || 'No se pudo conectar con Mercado Pago'
-    return {
-      success: false,
-      initPoint: null,
-      isSimulated: false,
-      error: errorMsg,
-      monthlyAmount: effectiveMonthlyAmount,
-      tenantName: tenant?.name || 'Club Deportivo',
-    }
-  }
-}
-
-/**
- * Sincroniza dinámicamente el importe mensual en Mercado Pago PreApproval
- * si la tarifa del club o la cantidad de canchas activas ha cambiado.
- * Garantiza que Mercado Pago facture la cuota exacta sin desfasajes ni pérdidas de ingresos.
- */
-export async function syncPreapprovalAmountIfNeeded(
-  tenantId: string,
-  targetAmount?: number
-): Promise<{ success: boolean; synced: boolean; currentAmount?: number; error?: string }> {
-  const serviceClient = await createServiceClient()
-  const { data: tenant } = await serviceClient
-    .from('tenants')
-    .select('id, name, mp_preapproval_id, description')
-    .eq('id', tenantId)
-    .maybeSingle()
-
-  if (!tenant) {
-    return { success: false, synced: false, error: 'Club no encontrado' }
-  }
-
-  let preapprovalId = tenant.mp_preapproval_id
-  if (!preapprovalId && tenant.description) {
-    try {
-      const meta = JSON.parse(tenant.description)
-      preapprovalId = (meta.mp_preapproval_id as string) || (meta.preapproval_id as string)
-    } catch {}
-  }
-
-  if (!preapprovalId || preapprovalId.startsWith('simulated_') || preapprovalId.startsWith('token_')) {
-    return { success: true, synced: false }
-  }
-
-  let effectiveAmount = targetAmount
-  if (effectiveAmount === undefined || effectiveAmount <= 0) {
-    const summary = await getClubBillingSummary(tenantId)
-    effectiveAmount = summary.pricing.monthlyFeeArs
-  }
-
-  effectiveAmount = Math.max(15, Math.round(effectiveAmount))
-
-  const mpToken = process.env.MP_SUPERADMIN_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN
-  if (!mpToken || mpToken.startsWith('TEST-0000000000000000')) {
-    return { success: true, synced: false, currentAmount: effectiveAmount }
-  }
-
-  try {
-    const mpConfig = new MercadoPagoConfig({ accessToken: mpToken })
-    const preApprovalClient = new PreApproval(mpConfig)
-    const currentSub = await preApprovalClient.get({ id: preapprovalId })
-
-    const currentSubAmount = Number(currentSub?.auto_recurring?.transaction_amount || 0)
-    if (Math.round(currentSubAmount) !== effectiveAmount) {
-      console.log(`[syncPreapprovalAmountIfNeeded] Sincronizando cuota para ${tenant.name} (${tenantId}) en MP: de $${currentSubAmount} a $${effectiveAmount} ARS`)
-      await preApprovalClient.update({
-        id: preapprovalId,
-        body: {
-          auto_recurring: {
-            transaction_amount: effectiveAmount,
-            currency_id: 'ARS',
-          },
-        },
-      })
-      return { success: true, synced: true, currentAmount: effectiveAmount }
-    }
-
-    return { success: true, synced: false, currentAmount: currentSubAmount }
-  } catch (err: unknown) {
-    console.error(`[syncPreapprovalAmountIfNeeded] Error actualizando PreApproval ${preapprovalId}:`, err)
-    return { success: false, synced: false, error: (err as Error)?.message }
-  }
+  return setupMonthlySubscriptionPreapprovalInternal(tenantId, customBackUrl, options)
 }
 
 /**
  * Inicia la vinculación de tarjeta y suscripción mensual recurrente mediante Mercado Pago.
- * Abre la experiencia oficial de Mercado Pago para autorizar el débito automático:
- * Hoy $0 cuota mensual (15 días de prueba gratis), primer débito automático en el día 16 y cada 30 días.
  */
 export async function setupCardLinkingCheckoutPreference(
-  tenantId: string, 
+  tenantId: string,
   customBackUrl?: string,
   billingFrequency?: 'MONTHLY' | 'ANNUAL'
 ) {
-  // Delegamos directamente a setupMonthlySubscriptionPreapproval para crear un contrato
-  // oficial PreApproval en Mercado Pago. Esto garantiza recurrencia mensual o anual automática sin fallas.
   const res = await setupMonthlySubscriptionPreapproval(tenantId, customBackUrl, { billingFrequency })
   return {
     ...res,
-    preferenceId: res.preapprovalId, // Mantiene compatibilidad con interfaces existentes
+    preferenceId: 'preapprovalId' in res ? res.preapprovalId : undefined,
   }
 }
 
 /**
- * Confirma la vinculación de tarjeta tras el retorno del checkout de Mercado Pago,
- * comprobando estrictamente que el pago fue APROBADO en la API oficial de Mercado Pago
- * y guardando la tarjeta real utilizada en el perfil del club.
+ * Confirma la vinculación de tarjeta tras el retorno del checkout de Mercado Pago.
  */
 export async function confirmCardSetupFromMercadoPagoPayment(
-  tenantId: string, 
-  paymentIdParam?: string,
-  options?: { skipAuth?: boolean }
+  tenantId: string,
+  paymentIdParam?: string
 ): Promise<{
   success: boolean
   error?: string
@@ -1408,233 +1017,16 @@ export async function confirmCardSetupFromMercadoPagoPayment(
   cardLast4?: string
   cardHolder?: string
 }> {
-  const serviceClient = await createServiceClient()
-
-  if (!paymentIdParam) {
-    return {
-      success: false,
-      error: 'No se recibió identificador de transacción de Mercado Pago.',
-    }
+  const resolvedTenantId = await resolveEffectiveTenantId(tenantId)
+  if (!resolvedTenantId) {
+    return { success: false, error: 'Acceso no autorizado o club no identificado.' }
+  }
+  const auth = await assertTenantAdmin(resolvedTenantId)
+  if (!auth.authorized) {
+    return { success: false, error: auth.error || 'No autorizado' }
   }
 
-  const mpToken = process.env.MP_SUPERADMIN_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN
-  if (!mpToken || mpToken.startsWith('TEST-0000000000000000')) {
-    const actRes = await confirmAndActivateSubscriptionWithCard(
-      tenantId,
-      {
-        cardBrand: 'VISA',
-        cardLast4: '4242',
-        cardHolder: 'Titular Prueba',
-      },
-      {
-        ...options,
-        verifiedGateway: 'MERCADO_PAGO',
-        verificationId: 'simulated_mp',
-      }
-    )
-    return {
-      success: actRes.success,
-      error: actRes.error,
-      cardBrand: 'VISA',
-      cardLast4: '4242',
-      cardHolder: 'Titular Prueba',
-    }
-  }
-
-  let cardBrand = 'MERCADO PAGO'
-  let cardLast4 = 'MP'
-  let cardHolder = 'Titular Mercado Pago'
-  let paymentApproved = false
-  let effectiveTenantId = tenantId
-  const cookieStore = await cookies()
-
-  try {
-    const response = await fetch(`https://api.mercadopago.com/v1/payments/${paymentIdParam}`, {
-      headers: {
-        Authorization: `Bearer ${mpToken}`,
-        'Content-Type': 'application/json',
-      },
-      cache: 'no-store',
-    })
-
-    if (!response.ok) {
-      return {
-        success: false,
-        error: 'No se pudo verificar el pago en Mercado Pago.',
-      }
-    }
-
-    const paymentData = await response.json()
-
-    // 1. Extraer o validar tenantId real desde external_reference si no vino o vino genérico
-    if (!effectiveTenantId || effectiveTenantId === '00000000-0000-0000-0000-000000000001' || effectiveTenantId.startsWith('demo-')) {
-      if (paymentData?.external_reference && paymentData.external_reference.startsWith('card_link_')) {
-        const extracted = paymentData.external_reference.replace(/^card_link_/, '').split('_')[0]
-        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(extracted)) {
-          effectiveTenantId = extracted
-        }
-      }
-    }
-
-    if (!effectiveTenantId || effectiveTenantId === '00000000-0000-0000-0000-000000000001') {
-      const cId = cookieStore.get('canchar_tenant_id')?.value || cookieStore.get('demo_tenant_id')?.value
-      if (cId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cId)) {
-        effectiveTenantId = cId
-      }
-    }
-
-    if (!effectiveTenantId || effectiveTenantId === '00000000-0000-0000-0000-000000000001') {
-      return {
-        success: false,
-        error: 'No se pudo identificar el club correspondiente a este pago.',
-      }
-    }
-
-    // 2. Verificar estado del pago: Aprobado o Reembolsado (tras reintegro exitoso de los $15)
-    const isApprovedOrRefunded =
-      paymentData?.status === 'approved' ||
-      paymentData?.status === 'refunded' ||
-      paymentData?.status_detail === 'refunded' ||
-      paymentData?.status_detail === 'accredited' ||
-      (Array.isArray(paymentData?.refunds) && paymentData.refunds.length > 0)
-
-    if (!paymentData || !isApprovedOrRefunded) {
-      const detail = mapMpRejectionDetail(paymentData?.status_detail) || paymentData?.status || 'no aprobado'
-      return {
-        success: false,
-        error: `La operación no fue aprobada por tu banco o Mercado Pago (${detail}). Por favor verificá los fondos o probá con otra tarjeta.`,
-      }
-    }
-
-    // 3. Verificar external_reference para garantizar pertenencia al club
-    if (paymentData.external_reference && !paymentData.external_reference.includes(effectiveTenantId)) {
-      return {
-        success: false,
-        error: 'El identificador de pago no corresponde a este club.',
-      }
-    }
-
-    paymentApproved = true
-
-    // 4. Reconocer método de pago: Dinero en Cuenta o Tarjeta bancaria guardada
-    if (paymentData.payment_type_id === 'account_money' || paymentData.payment_method_id === 'account_money') {
-      cardBrand = 'MERCADO PAGO'
-      cardLast4 = 'MP'
-      cardHolder = paymentData.payer?.email || 'Dinero en Cuenta MP'
-    } else {
-      if (paymentData.payment_method_id) {
-        const rawMethod = String(paymentData.payment_method_id).toUpperCase()
-        cardBrand = rawMethod.replace('DEB', '').replace('CRED', '').trim() || rawMethod
-      }
-      if (paymentData.card?.last_four_digits) {
-        cardLast4 = String(paymentData.card.last_four_digits)
-      }
-      if (paymentData.card?.cardholder?.name) {
-        cardHolder = String(paymentData.card.cardholder.name).toUpperCase()
-      } else if (paymentData.payer?.email) {
-        cardHolder = String(paymentData.payer.email)
-      }
-    }
-
-    // 5. Reembolsar los $15 ARS de validación técnica solo si aún no fue reembolsado
-    const alreadyRefunded =
-      paymentData.status === 'refunded' ||
-      paymentData.status_detail === 'refunded' ||
-      (Array.isArray(paymentData.refunds) && paymentData.refunds.length > 0)
-
-    if (!alreadyRefunded) {
-      try {
-        const mpConfig = new MercadoPagoConfig({ accessToken: mpToken })
-        const refundClient = new PaymentRefund(mpConfig)
-        await refundClient.create({ payment_id: paymentIdParam })
-      } catch (refErr) {
-        console.warn('Could not auto-refund payment, crediting tenant balance instead:', refErr)
-        try {
-          const { data: currentT } = await serviceClient
-            .from('tenants')
-            .select('current_balance')
-            .eq('id', effectiveTenantId)
-            .maybeSingle()
-          if (currentT) {
-            const currentBal = Number(currentT.current_balance ?? 0)
-            await serviceClient
-              .from('tenants')
-              .update({ current_balance: currentBal - 15 })
-              .eq('id', effectiveTenantId)
-          }
-        } catch {}
-      }
-    }
-  } catch (err) {
-    console.error('Error fetching payment details from MP API:', err)
-    return {
-      success: false,
-      error: 'Error al contactar la pasarela de Mercado Pago.',
-    }
-  }
-
-  if (!paymentApproved) {
-    return {
-      success: false,
-      error: 'La tarjeta no fue aprobada por la entidad bancaria en Mercado Pago.',
-    }
-  }
-
-  // Activar suscripción y guardar la tarjeta verificada en el perfil del club
-  const activateRes = await confirmAndActivateSubscriptionWithCard(
-    effectiveTenantId,
-    {
-      cardBrand,
-      cardLast4,
-      cardHolder,
-    },
-    {
-      ...options,
-      skipAuth: true, // Validado formalmente contra la API oficial de Mercado Pago
-      verifiedGateway: 'MERCADO_PAGO',
-      verificationId: paymentIdParam,
-    }
-  )
-
-  // Sincronizar cookies de sesión para que el club ("Sidiet") quede autenticado y no pierda datos
-  try {
-    const { data: tenantObj } = await serviceClient
-      .from('tenants')
-      .select('id, name, slug')
-      .eq('id', effectiveTenantId)
-      .maybeSingle()
-
-    if (tenantObj) {
-      const isProd = process.env.NODE_ENV === 'production'
-      const secOpts = { path: '/', maxAge: 86400 * 30, secure: isProd, sameSite: 'lax' as const, httpOnly: true }
-      const uiOpts = { path: '/', maxAge: 86400 * 30, secure: isProd, sameSite: 'lax' as const, httpOnly: false }
-      cookieStore.set('canchar_tenant_id', tenantObj.id, secOpts)
-      cookieStore.set('demo_tenant_id', tenantObj.id, secOpts)
-      cookieStore.set('demo_tenant_name', tenantObj.name, uiOpts)
-      cookieStore.set('demo_tenant_slug', tenantObj.slug, uiOpts)
-      cookieStore.set('demo_has_card', 'true', uiOpts)
-      cookieStore.set('demo_card_last4', cardLast4, uiOpts)
-      cookieStore.set('demo_card_brand', cardBrand, uiOpts)
-      cookieStore.set('demo_card_holder', cardHolder, uiOpts)
-      cookieStore.set('demo_subscription_status', 'ACTIVE', uiOpts)
-      cookieStore.set('demo_is_active', 'true', uiOpts)
-      cookieStore.delete('new_club_pending_activation')
-    }
-  } catch (cookieErr) {
-    console.warn('Warning updating cookies on card confirm:', cookieErr)
-  }
-
-  revalidatePath('/onboarding/tarjeta')
-  revalidatePath('/dashboard')
-  revalidatePath('/dashboard/plan')
-
-  return {
-    success: activateRes.success,
-    error: activateRes.error,
-    cardBrand,
-    cardLast4,
-    cardHolder,
-  }
+  return confirmCardSetupFromMercadoPagoPaymentInternal(resolvedTenantId, paymentIdParam)
 }
 
 /**
@@ -1642,8 +1034,7 @@ export async function confirmCardSetupFromMercadoPagoPayment(
  */
 export async function confirmPreapprovalSubscriptionFromMercadoPago(
   tenantId: string,
-  preapprovalIdParam?: string,
-  options?: { skipAuth?: boolean }
+  preapprovalIdParam?: string
 ): Promise<{
   success: boolean
   error?: string
@@ -1651,89 +1042,16 @@ export async function confirmPreapprovalSubscriptionFromMercadoPago(
   cardLast4?: string
   cardHolder?: string
 }> {
-  if (!preapprovalIdParam) {
-    return {
-      success: false,
-      error: 'No se recibió identificador de suscripción de Mercado Pago.',
-    }
+  const resolvedTenantId = await resolveEffectiveTenantId(tenantId)
+  if (!resolvedTenantId) {
+    return { success: false, error: 'Acceso no autorizado o club no identificado.' }
+  }
+  const auth = await assertTenantAdmin(resolvedTenantId)
+  if (!auth.authorized) {
+    return { success: false, error: auth.error || 'No autorizado' }
   }
 
-  const mpToken = process.env.MP_SUPERADMIN_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN
-  if (!mpToken || mpToken.startsWith('TEST-0000000000000000')) {
-    const actRes = await confirmAndActivateSubscriptionWithCard(
-      tenantId,
-      {
-        cardBrand: 'MERCADO PAGO',
-        cardLast4: 'MP',
-        cardHolder: 'Titular Débito Automático',
-      },
-      {
-        ...options,
-        verifiedGateway: 'PREAPPROVAL',
-        verificationId: 'simulated_preapproval',
-      }
-    )
-    return {
-      success: actRes.success,
-      error: actRes.error,
-      cardBrand: 'MERCADO PAGO',
-      cardLast4: 'MP',
-      cardHolder: 'Titular Débito Automático',
-    }
-  }
-
-  try {
-    const mpConfig = new MercadoPagoConfig({ accessToken: mpToken })
-    const preApprovalClient = new PreApproval(mpConfig)
-    const sub = await preApprovalClient.get({ id: preapprovalIdParam })
-
-    if (!sub || (sub.status !== 'authorized' && sub.status !== 'pending')) {
-      return {
-        success: false,
-        error: `La suscripción en Mercado Pago no está activa (estado: ${sub?.status || 'desconocido'}).`,
-      }
-    }
-
-    let cardBrand = 'MERCADO PAGO'
-    const cardLast4 = 'MP'
-    const cardHolder = sub.payer_email || 'Titular Mercado Pago'
-
-    if (sub.payment_method_id) {
-      cardBrand = String(sub.payment_method_id).toUpperCase()
-    }
-
-    const activateRes = await confirmAndActivateSubscriptionWithCard(
-      tenantId,
-      {
-        cardBrand,
-        cardLast4,
-        cardHolder,
-      },
-      {
-        ...options,
-        verifiedGateway: 'PREAPPROVAL',
-        verificationId: preapprovalIdParam,
-      }
-    )
-
-    revalidatePath('/onboarding/tarjeta')
-    revalidatePath('/dashboard')
-    revalidatePath('/dashboard/plan')
-
-    return {
-      success: activateRes.success,
-      error: activateRes.error,
-      cardBrand,
-      cardLast4,
-      cardHolder,
-    }
-  } catch (err: unknown) {
-    console.error('Error verifying MP Preapproval:', err)
-    return {
-      success: false,
-      error: (err as Error)?.message || 'No se pudo verificar la suscripción en Mercado Pago.',
-    }
-  }
+  return confirmPreapprovalSubscriptionFromMercadoPagoInternal(resolvedTenantId, preapprovalIdParam)
 }
 
 /**
@@ -1837,8 +1155,7 @@ export async function validateAndRegisterCardWithMercadoPago(
     cardExpiry?: string
     cardCvv?: string
     cardDni?: string
-  },
-  options?: { skipAuth?: boolean }
+  }
 ): Promise<{
   success: boolean
   error?: string
@@ -1847,140 +1164,71 @@ export async function validateAndRegisterCardWithMercadoPago(
   cardHolder?: string
 }> {
   const isTokenized = Boolean(data.cardTokenId && data.cardTokenId.trim())
-  const cleanNumber = (data.cardNumber || '').replace(/\D/g, '')
+  if (data.cardNumber?.trim() || data.cardCvv?.trim() || !isTokenized) {
+    return {
+      success: false,
+      error: 'Por seguridad PCI-DSS, los datos de la tarjeta deben tokenizarse directamente en el navegador con Mercado Pago SDK v2.',
+    }
+  }
+
   const cleanHolder = (data.cardHolder || '').trim().toUpperCase()
   const cleanExpiry = (data.cardExpiry || '').trim()
-  const cleanCvv = (data.cardCvv || '').replace(/\D/g, '')
   const cleanDni = (data.cardDni || '').replace(/\D/g, '')
 
-  let detectedBrand: { brand: string } = { brand: data.cardBrand || 'VISA' }
-  let expCheck: { valid: boolean; month?: number; year?: number; error?: string } = { valid: true, month: 12, year: 2030 }
+  const detectedBrand: { brand: string } = { brand: data.cardBrand || 'VISA' }
 
-  // 1. Limpieza y validación de formato estricto (solo si no viene pre-tokenizada por el cliente)
-  if (!isTokenized) {
-    if (cleanNumber.length < 15 || cleanNumber.length > 16) {
-      return {
-        success: false,
-        error: 'El número de tarjeta debe tener 15 o 16 dígitos.',
-      }
-    }
-
-    // Validación de algoritmo de Luhn (Módulo 10)
-    if (!isValidLuhn(cleanNumber)) {
-      return {
-        success: false,
-        error: 'Número de tarjeta inválido. No supera el algoritmo de validación bancaria (Luhn). Verificá los 16 dígitos de tu plástico.',
-      }
-    }
-
-    // Detección de emisor bancario
-    const brand = detectCardBrand(cleanNumber)
-    if (!brand) {
-      return {
-        success: false,
-        error: 'Entidad emisora no válida. Ingresá una tarjeta Visa, Mastercard, American Express, Cabal o Naranja.',
-      }
-    }
-    detectedBrand = brand
-
-    // Validación de fecha de vencimiento
-    expCheck = isValidExpiry(cleanExpiry)
+  // 1. Validaciones no sensibles del titular/expiración/DNI cuando se informan
+  if (cleanExpiry) {
+    const expCheck = isValidExpiry(cleanExpiry)
     if (!expCheck.valid) {
       return {
         success: false,
         error: expCheck.error || 'Fecha de vencimiento inválida.',
       }
     }
+  }
 
-    // Validación de CVV
-    if (!isValidCvv(cleanCvv, detectedBrand.brand)) {
-      return {
-        success: false,
-        error: 'Código de seguridad (CVV) inválido. Debe tener 3 dígitos (o 4 dígitos en Amex).',
-      }
-    }
-
-    // Validación de DNI
-    if (!isValidDni(cleanDni)) {
-      return {
-        success: false,
-        error: 'El DNI del titular debe tener 7 u 8 dígitos numéricos.',
-      }
-    }
-
-    // Validación de titular
-    if (!isValidCardholder(cleanHolder)) {
-      return {
-        success: false,
-        error: 'Ingresá el nombre y apellido completo del titular como figura en el plástico.',
-      }
-    }
-  } else {
-    if (cleanHolder && !isValidCardholder(cleanHolder)) {
-      return {
-        success: false,
-        error: 'Ingresá el nombre y apellido completo del titular como figura en el plástico.',
-      }
+  if (cleanDni && !isValidDni(cleanDni)) {
+    return {
+      success: false,
+      error: 'El DNI del titular debe tener 7 u 8 dígitos numéricos.',
     }
   }
 
-  // 2. Resolver el tenant
+  if (cleanHolder && !isValidCardholder(cleanHolder)) {
+    return {
+      success: false,
+      error: 'Ingresá el nombre y apellido completo del titular como figura en el plástico.',
+    }
+  }
+
+  // 2. Resolver el tenant estrictamente desde la sesión autenticada
   const serviceClient = await createServiceClient()
-  const cookieStore = await cookies()
-  let tenantId = data.tenantId
-
-  if (!tenantId || tenantId === '00000000-0000-0000-0000-000000000001' || tenantId.startsWith('demo-')) {
-    const cId = cookieStore.get('canchar_tenant_id')?.value || cookieStore.get('demo_tenant_id')?.value
-    if (cId && !cId.startsWith('demo-')) {
-      tenantId = cId
-    } else {
-      const slug = cookieStore.get('demo_tenant_slug')?.value
-      if (slug && slug !== 'mi-club') {
-        const { data: t } = await serviceClient.from('tenants').select('id').eq('slug', slug).maybeSingle()
-        if (t?.id) tenantId = t.id
-      }
-    }
+  const tenantId = await resolveEffectiveTenantId(data.tenantId)
+  if (!tenantId) {
+    return { success: false, error: 'No se pudo identificar el club o sesión expirada.' }
   }
 
-  if (!tenantId || tenantId === '00000000-0000-0000-0000-000000000001') {
-    const supabase = await createClient()
-    const { data: { user } } = await supabase.auth.getUser()
-    if (user) {
-      const { data: profile } = await serviceClient
-        .from('profiles')
-        .select('tenant_id')
-        .eq('id', user.id)
-        .maybeSingle()
-      if (profile?.tenant_id) {
-        tenantId = profile.tenant_id
-      }
-    }
-  }
-
-  if (!tenantId || tenantId === '00000000-0000-0000-0000-000000000001') {
-    return { success: false, error: 'No se pudo identificar el club' }
-  }
-
-  if (!options?.skipAuth) {
-    const auth = await assertTenantAdmin(tenantId)
-    if (!auth.authorized) {
-      return { success: false, error: auth.error || 'No autorizado' }
-    }
+  const auth = await assertTenantAdmin(tenantId)
+  if (!auth.authorized) {
+    return { success: false, error: auth.error || 'No autorizado' }
   }
 
   const mpToken = process.env.MP_SUPERADMIN_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN
   const isSimulation = !mpToken || mpToken.startsWith('TEST-0000000000000000')
 
   if (isSimulation) {
-    const actRes = await confirmAndActivateSubscriptionWithCard(
+    if (process.env.NODE_ENV === 'production') {
+      return { success: false, error: 'Pasarela oficial de Mercado Pago no configurada en producción.' }
+    }
+    const actRes = await confirmAndActivateSubscriptionWithCardInternal(
       tenantId,
       {
         cardBrand: data.cardBrand || detectedBrand.brand,
-        cardLast4: data.cardLast4 || (cleanNumber ? cleanNumber.slice(-4) : '4242'),
+        cardLast4: data.cardLast4 || '4242',
         cardHolder: cleanHolder || 'TITULAR REGISTRADO',
       },
       {
-        skipAuth: options?.skipAuth,
         verifiedGateway: 'MERCADO_PAGO',
         verificationId: 'simulated_local',
       }
@@ -1989,82 +1237,16 @@ export async function validateAndRegisterCardWithMercadoPago(
       success: actRes.success,
       error: actRes.error,
       cardBrand: data.cardBrand || detectedBrand.brand,
-      cardLast4: data.cardLast4 || (cleanNumber ? cleanNumber.slice(-4) : '4242'),
+      cardLast4: data.cardLast4 || '4242',
       cardHolder: cleanHolder || 'TITULAR REGISTRADO',
     }
   }
 
-  // 3. Tokenización bancaria con Mercado Pago
+  // 3. Token pre-emitido directamente en el navegador contra Mercado Pago SDK v2 (PCI-DSS SAQ A-EP)
   const mpConfig = new MercadoPagoConfig({ accessToken: mpToken })
-  const cardTokenClient = new CardToken(mpConfig)
-
-  let cardToken: { id?: string; luhn_validation?: boolean } | undefined
-  let resolvedCard: { brandName: string; paymentMethodId: string | null; issuerId?: number | null } = {
+  const cardToken: { id: string } = { id: data.cardTokenId!.trim() }
+  const resolvedCard: { brandName: string } = {
     brandName: data.cardBrand || detectedBrand.brand,
-    paymentMethodId: null,
-    issuerId: null,
-  }
-
-  if (isTokenized && data.cardTokenId) {
-    // Si la tarjeta ya fue tokenizada en el cliente directamente contra Mercado Pago SDK,
-    // se utiliza el cardTokenId emitido evitando manipular o persistir PAN/CVV (PCI-DSS)
-    cardToken = { id: data.cardTokenId.trim(), luhn_validation: true }
-  } else {
-    // Resolver previamente el payment_method_id y el issuer_id exacto según el BIN
-    const bin = cleanNumber.slice(0, 6)
-    const publicKey = process.env.NEXT_PUBLIC_MP_PUBLIC_KEY || process.env.MP_PUBLIC_KEY
-    const cardInfo = await resolveCardPaymentMethodAndIssuer(bin, detectedBrand.brand, mpToken, publicKey)
-    resolvedCard = {
-      brandName: cardInfo.brandName,
-      paymentMethodId: cardInfo.paymentMethodId,
-      issuerId: cardInfo.issuerId ?? null,
-    }
-
-    try {
-      const createdToken = await cardTokenClient.create({
-        body: {
-          card_number: cleanNumber,
-          expiration_month: String(expCheck.month),
-          expiration_year: String(expCheck.year),
-          security_code: cleanCvv,
-          cardholder: {
-            name: cleanHolder,
-            identification: {
-              type: 'DNI',
-              number: cleanDni,
-            },
-          },
-        } as unknown as Parameters<typeof cardTokenClient.create>[0]['body'],
-      })
-      cardToken = createdToken
-    } catch (err: unknown) {
-      console.error('Error tokenizing card in Mercado Pago:', err)
-      return {
-        success: false,
-        error: 'Mercado Pago no pudo validar esta tarjeta. Verificá que los números correspondan a una tarjeta emitida por un banco.',
-      }
-    }
-
-    if (!cardToken || !cardToken.id) {
-      return {
-        success: false,
-        error: 'No se pudo generar la credencial segura para la tarjeta.',
-      }
-    }
-
-    if (cardToken.luhn_validation === false) {
-      return {
-        success: false,
-        error: 'Mercado Pago detectó que la tarjeta no es válida.',
-      }
-    }
-  }
-
-  if (!cardToken || !cardToken.id) {
-    return {
-      success: false,
-      error: 'Credencial segura de tarjeta no disponible.',
-    }
   }
 
   // 4. Registro y validación oficial de recurrencia en Mercado Pago
@@ -2160,10 +1342,10 @@ export async function validateAndRegisterCardWithMercadoPago(
 
   // 5. Activar el club con el contrato de débito recurrente PreApproval legítimo de Mercado Pago
   const verifiedBrand = resolvedCard?.brandName || data.cardBrand || detectedBrand.brand
-  const verifiedLast4 = data.cardLast4 || (cleanNumber ? cleanNumber.slice(-4) : 'XXXX')
+  const verifiedLast4 = data.cardLast4 || 'XXXX'
   const verifiedHolder = cleanHolder || 'TITULAR REGISTRADO'
 
-  const activateRes = await confirmAndActivateSubscriptionWithCard(
+  const activateRes = await confirmAndActivateSubscriptionWithCardInternal(
     tenantId,
     {
       cardBrand: verifiedBrand,
@@ -2171,7 +1353,6 @@ export async function validateAndRegisterCardWithMercadoPago(
       cardHolder: verifiedHolder,
     },
     {
-      ...options,
       verifiedGateway: 'PREAPPROVAL',
       verificationId: preapprovalId,
     }
@@ -2188,292 +1369,6 @@ export async function validateAndRegisterCardWithMercadoPago(
     cardLast4: verifiedLast4,
     cardHolder: verifiedHolder,
   }
-}
-
-/**
- * Confirma la vinculación obligatoria de tarjeta de débito/crédito para el abono del club
- * y activa inmediatamente el club para que pueda comenzar a operar sus 15 días gratis.
- * REQUIERE que la tarjeta haya sido validada previamente por Mercado Pago.
- */
-export async function confirmAndActivateSubscriptionWithCard(
-  tenantIdParam?: string, 
-  cardData?: { 
-    cardHolder?: string
-    cardLast4?: string
-    cardBrand?: string 
-  },
-  options?: {
-    skipAuth?: boolean
-    verifiedGateway?: 'MERCADO_PAGO' | 'PREAPPROVAL'
-    verificationId?: string
-  }
-) {
-  const mpToken = process.env.MP_SUPERADMIN_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN
-  const isSimulation = !mpToken || mpToken.startsWith('TEST-0000000000000000')
-
-  // Blindaje de seguridad: no permitir activación sin pasarela bancaria oficial
-  if (!isSimulation && !options?.verifiedGateway) {
-    return {
-      success: false,
-      error: 'La activación del club requiere que la tarjeta sea validada previamente por Mercado Pago.',
-    }
-  }
-
-  const serviceClient = await createServiceClient()
-  const cookieStore = await cookies()
-
-  // 1. Resolver el tenantId real
-  let tenantId = tenantIdParam
-  if (!tenantId || tenantId === '00000000-0000-0000-0000-000000000001' || tenantId.startsWith('demo-')) {
-    const cId = cookieStore.get('canchar_tenant_id')?.value || cookieStore.get('demo_tenant_id')?.value
-    if (cId && !cId.startsWith('demo-')) {
-      tenantId = cId
-    } else {
-      const slug = cookieStore.get('demo_tenant_slug')?.value
-      if (slug && slug !== 'mi-club') {
-        const { data: t } = await serviceClient.from('tenants').select('id').eq('slug', slug).maybeSingle()
-        if (t?.id) tenantId = t.id
-      }
-    }
-  }
-
-  // Si aún no tenemos tenantId, buscar por el usuario autenticado
-  if (!tenantId || tenantId === '00000000-0000-0000-0000-000000000001') {
-    const supabase = await createClient()
-    const { data: { user } } = await supabase.auth.getUser()
-    if (user) {
-      const { data: profile } = await serviceClient
-        .from('profiles')
-        .select('tenant_id')
-        .eq('id', user.id)
-        .maybeSingle()
-      if (profile?.tenant_id) {
-        tenantId = profile.tenant_id
-      }
-    }
-  }
-
-  if (!tenantId || tenantId === '00000000-0000-0000-0000-000000000001') {
-    return { success: false, error: 'No se pudo identificar el club' }
-  }
-
-  if (!options?.skipAuth) {
-    const auth = await assertTenantAdmin(tenantId)
-    if (!auth.authorized) {
-      return { success: false, error: auth.error || 'No autorizado' }
-    }
-  }
-
-  let savedPlanId: SaaSPlanId | undefined = undefined
-  let clubName = 'Club'
-  let clubSlug: string | undefined = undefined
-  let isTrial = false
-
-  // 2. Activar el club en la base de datos con serviceClient
-  if (tenantId && !tenantId.startsWith('demo-')) {
-    let meta: Record<string, unknown> = {}
-    try {
-      const { data: currentT } = await serviceClient
-        .from('tenants')
-        .select('name, slug, description, plan_id')
-        .eq('id', tenantId)
-        .maybeSingle()
-      if (currentT?.name) clubName = currentT.name
-      if (currentT?.slug) clubSlug = currentT.slug
-      if (currentT?.plan_id && ['CHICO_1', 'MEDIANO_2', 'CONSOLIDADO_3_4', 'GRANDE_5_PLUS'].includes(currentT.plan_id)) {
-        savedPlanId = currentT.plan_id as SaaSPlanId
-      }
-      if (currentT?.description) {
-        meta = JSON.parse(currentT.description)
-        if (meta.is_trial) isTrial = Boolean(meta.is_trial)
-        if (!savedPlanId && meta.plan_id && ['CHICO_1', 'MEDIANO_2', 'CONSOLIDADO_3_4', 'GRANDE_5_PLUS'].includes(meta.plan_id as string)) {
-          savedPlanId = meta.plan_id as SaaSPlanId
-        }
-      }
-    } catch {}
-
-    meta.card_linked = true
-    meta.card_linked_at = new Date().toISOString()
-    if (cardData?.cardLast4) meta.card_last4 = cardData.cardLast4
-    if (cardData?.cardBrand) meta.card_brand = cardData.cardBrand
-    if (cardData?.cardHolder) meta.card_holder = cardData.cardHolder
-    let effectivePreapprovalId: string | null = null
-    if (options?.verificationId && !options.verificationId.startsWith('token_') && !options.verificationId.startsWith('simulated_')) {
-      effectivePreapprovalId = options.verificationId
-    } else if (meta.mp_preapproval_id && typeof meta.mp_preapproval_id === 'string' && !meta.mp_preapproval_id.startsWith('token_') && !meta.mp_preapproval_id.startsWith('simulated_')) {
-      effectivePreapprovalId = meta.mp_preapproval_id
-    }
-
-    if (effectivePreapprovalId) {
-      meta.mp_preapproval_id = effectivePreapprovalId
-      meta.preapproval_id = effectivePreapprovalId
-    } else if (options?.verificationId) {
-      meta.mp_preapproval_id = options.verificationId
-      meta.preapproval_id = options.verificationId
-    }
-    delete meta.pending_card
-    delete meta.pending_card_onboarding
-
-    if (!meta.trial_ends_at) {
-      meta.trial_ends_at = new Date(Date.now() + 15 * 86400000).toISOString()
-      meta.trial_days = 15
-      meta.trial_activated_at = new Date().toISOString()
-    }
-    const isStillTrial = new Date() < new Date(String(meta.trial_ends_at))
-    meta.is_trial = isStillTrial
-
-    let targetStatus: TenantSubscriptionStatus = 'ACTIVE'
-    if (!isStillTrial) {
-      const { data: unpaidInvs } = await serviceClient
-        .from('tenant_invoices')
-        .select('id')
-        .eq('tenant_id', tenantId)
-        .in('status', ['UNPAID', 'DRAFT'])
-        .limit(1)
-      if (unpaidInvs && unpaidInvs.length > 0) {
-        targetStatus = 'PAYMENT_PENDING'
-      }
-    }
-
-    const { error: tenantErr } = await serviceClient
-      .from('tenants')
-      .update({
-        is_active: true,
-        subscription_status: targetStatus,
-        payment_methods: ['CARD', 'MERCADO_PAGO'],
-        mp_preapproval_id: effectivePreapprovalId,
-        description: JSON.stringify(meta),
-      })
-      .eq('id', tenantId)
-
-    if (tenantErr) {
-      console.error('Error updating tenant in confirmAndActivateSubscriptionWithCard:', tenantErr)
-    }
-
-    if (!effectivePreapprovalId && !isSimulation) {
-      setupMonthlySubscriptionPreapproval(tenantId).catch(err => {
-        console.warn('[confirmAndActivateSubscriptionWithCard] Preapproval diferido aviso:', err)
-      })
-    }
-
-    // Registrar o actualizar registro en saas_subscriptions
-    try {
-      const summary = await getClubBillingSummary(tenantId)
-      const periodStart = getArgentinaTodayIso()
-      const periodEnd = summary.nextDueDate || getArgentinaTodayIso(new Date(Date.now() + 15 * 86400000))
-      const refPriceCents = Math.round((summary.pricing?.highestSlotPriceArs || 0) * 100)
-      const multiplier = summary.pricing?.multiplier || 1.5
-
-      const notes = cardData
-        ? `Tarjeta ${cardData.cardBrand || 'Crédito/Débito'} terminada en ${cardData.cardLast4 || 'XXXX'} vinculada. Titular: ${cardData.cardHolder || 'Titular'}. 15 días de prueba bonificados ($0 hoy).`
-        : 'Tarjeta de Débito/Crédito vinculada en el alta del club. 15 días de prueba bonificados ($0 hoy).'
-
-      const { error: subErr } = await serviceClient
-        .from('saas_subscriptions')
-        .upsert({
-          tenant_id: tenantId,
-          plan: 'STANDARD',
-          status: 'active',
-          billing_period_start: periodStart,
-          billing_period_end: periodEnd,
-          reference_slot_price_cents: refPriceCents,
-          plan_multiplier: multiplier,
-          minimum_fee_cents: 0,
-          paid_at: null, // Prueba gratuita activa ($0 cobrado hoy)
-          payment_notes: notes,
-        }, { onConflict: 'tenant_id,billing_period_start' })
-
-      if (subErr) {
-        console.error('Error upserting saas_subscriptions in confirmAndActivateSubscriptionWithCard:', subErr)
-      }
-    } catch (e) {
-      console.error('Notice on saas_subscriptions upsert:', e)
-    }
-  }
-
-  // 3. Actualizar cookies de sesión para reflejar estado activo inmediatamente
-  try {
-    if (tenantId) {
-      cookieStore.set('canchar_tenant_id', tenantId, { path: '/', maxAge: 60 * 60 * 24 * 30 })
-      cookieStore.set('demo_tenant_id', tenantId, { path: '/', maxAge: 60 * 60 * 24 * 30 })
-    }
-    cookieStore.set('demo_subscription_status', 'ACTIVE', { path: '/', maxAge: 60 * 60 * 24 * 30 })
-    cookieStore.set('demo_is_active', 'true', { path: '/', maxAge: 60 * 60 * 24 * 30 })
-    cookieStore.set('demo_has_card', 'true', { path: '/', maxAge: 60 * 60 * 24 * 30 })
-    if (cardData?.cardLast4) {
-      cookieStore.set('demo_card_last4', cardData.cardLast4, { path: '/', maxAge: 60 * 60 * 24 * 30 })
-    }
-    if (cardData?.cardBrand) {
-      cookieStore.set('demo_card_brand', cardData.cardBrand, { path: '/', maxAge: 60 * 60 * 24 * 30 })
-    }
-    if (cardData?.cardHolder) {
-      cookieStore.set('demo_card_holder', encodeURIComponent(cardData.cardHolder), { path: '/', maxAge: 60 * 60 * 24 * 30 })
-    }
-    cookieStore.delete('new_club_pending_activation')
-  } catch {}
-
-  // Asegurar que la cookie demo_plan_id refleje el plan contratado o las canchas reales
-  try {
-    const { data: activeCourts } = await serviceClient
-      .from('courts')
-      .select('id')
-      .eq('tenant_id', tenantId)
-      .eq('is_active', true)
-    const count = activeCourts?.length || 0
-    let effectivePlan: SaaSPlanId = savedPlanId || 'MEDIANO_2'
-    if (count > 0) {
-      const fromCourts = getPlanByCourtsCount(count).id
-      const PLAN_RANKS: Record<SaaSPlanId, number> = { CHICO_1: 1, MEDIANO_2: 2, CONSOLIDADO_3_4: 3, GRANDE_5_PLUS: 4 }
-      if (PLAN_RANKS[fromCourts] > PLAN_RANKS[effectivePlan]) {
-        effectivePlan = fromCourts
-      }
-    }
-    cookieStore.set('demo_plan_id', effectivePlan, { path: '/', maxAge: 60 * 60 * 24 * 30 })
-
-    // Telemetría inmediata al Superadmin
-    sendSuperadminAlert({
-      event: 'CARD_MANDATE_LINKED',
-      title: 'Tarjeta de Débito Automático Vinculada',
-      clubName,
-      clubSlug,
-      details: {
-        'Tarjeta': `${cardData?.cardBrand || 'TARJETA'} ****${cardData?.cardLast4 || '****'}`,
-        'Titular': cardData?.cardHolder || 'No especificado',
-        'Plan': effectivePlan,
-        'Período': isTrial ? 'En período de prueba (15 días bonificados)' : 'Cobro mensual regular',
-      },
-      priority: 'NORMAL',
-    }).catch(() => {})
-  } catch {}
-
-  // Si existe alguna factura UNPAID previa (por ejemplo saliendo de prueba o con cuota pendiente), cobrar automáticamente
-  try {
-    const { data: unpaidInv } = await serviceClient
-      .from('tenant_invoices')
-      .select('id')
-      .eq('tenant_id', tenantId)
-      .in('status', ['UNPAID', 'DRAFT'])
-      .order('due_date', { ascending: true })
-      .limit(1)
-      .maybeSingle()
-
-    if (unpaidInv) {
-      await executeTenantAutoDebit({
-        tenantId,
-        invoiceId: unpaidInv.id,
-      })
-    }
-  } catch (debitErr) {
-    console.warn('[confirmAndActivateSubscriptionWithCard] Error en cobro automático inmediato:', debitErr)
-  }
-
-  try { revalidatePath('/dashboard') } catch {}
-  try { revalidatePath('/dashboard/plan') } catch {}
-  try { revalidatePath('/onboarding/tarjeta') } catch {}
-  try { revalidatePath('/billing/suspended') } catch {}
-  try { revalidatePath('/superadmin') } catch {}
-
-  return { success: true }
 }
 
 /**
@@ -2792,143 +1687,16 @@ export async function undoSubscriptionRevocationAction(
  * Obtiene el cálculo detallado de reactivación de un club en mora/pausa:
  * Cuota base + 3% diario desde la fecha de vencimiento hasta el día del pago.
  */
-export async function getClubReactivationDetails(tenantIdParam?: string, overrideDays?: number) {
-  const serviceClient = await createServiceClient()
-  const cookieStore = await cookies()
-
-  let defaultTenantId = await resolveEffectiveTenantId(tenantIdParam)
+export async function getClubReactivationDetails(tenantIdParam?: string) {
+  const defaultTenantId = await resolveEffectiveTenantId(tenantIdParam)
   if (!defaultTenantId) {
-    if (process.env.NODE_ENV !== 'production') {
-      defaultTenantId = tenantIdParam || cookieStore.get('canchar_tenant_id')?.value || '00000000-0000-0000-0000-000000000001'
-    } else {
-      defaultTenantId = '00000000-0000-0000-0000-000000000001'
-    }
+    throw new Error('Acceso no autorizado: sesión o club inválido.')
   }
-
-  const { data: tenant } = await serviceClient
-    .from('tenants')
-    .select('id, name, slug, phone_whatsapp, subscription_status, current_balance, mp_preapproval_id, description')
-    .eq('id', defaultTenantId)
-    .maybeSingle()
-
-  const summary = await getClubBillingSummary(defaultTenantId)
-
-  const { data: invoice } = await serviceClient
-    .from('tenant_invoices')
-    .select('*')
-    .eq('tenant_id', defaultTenantId)
-    .in('status', ['UNPAID', 'DRAFT'])
-    .order('year', { ascending: false })
-    .order('month', { ascending: false })
-    .limit(1)
-    .maybeSingle()
-
-  const baseAmount = invoice ? Number(invoice.amount) : summary.pricing.monthlyFeeArs
-  const dueDate = invoice?.due_date || summary.pricing.nextDueDate
-
-  let isLinked = Boolean(tenant?.mp_preapproval_id)
-  if (!isLinked && tenant?.description) {
-    try {
-      const meta = JSON.parse(tenant.description)
-      if (meta.card_linked) isLinked = true
-    } catch {}
+  const auth = await assertTenantMember(defaultTenantId)
+  if (!auth.authorized) {
+    throw new Error(auth.error || 'No autorizado')
   }
-
-  const reactivation = calculateReactivationFee(baseAmount, dueDate, new Date(), overrideDays, { isLinkedCard: isLinked })
-
-  return {
-    tenantId: defaultTenantId,
-    tenantName: tenant?.name || 'Mi Club',
-    tenantSlug: tenant?.slug || 'mi-club',
-    subscriptionStatus: (tenant?.subscription_status || 'PAUSED') as TenantSubscriptionStatus,
-    reactivation,
-  }
-}
-
-/**
- * Función interna para aplicar el pago de reactivación de un club,
- * levantando la pausa inmediatamente a ACTIVE y dejando al día el balance y la facturación.
- */
-export async function applyReactivationPaymentInternal(params: {
-  tenantId: string
-  totalPaid: number
-  daysOverdue: number
-  surchargeAmount: number
-  paymentMethod: 'MERCADO_PAGO' | 'TRANSFERENCIA' | 'SIMULADO'
-  notes?: string
-}) {
-  const serviceClient = await createServiceClient()
-  const { tenantId, totalPaid, daysOverdue, surchargeAmount, paymentMethod, notes } = params
-
-  const now = new Date()
-  const currentMonth = now.getMonth() + 1
-  const currentYear = now.getFullYear()
-
-  // 1. Buscar si hay una factura pendiente existente para saldar
-  const { data: existingInv } = await serviceClient
-    .from('tenant_invoices')
-    .select('id')
-    .eq('tenant_id', tenantId)
-    .in('status', ['UNPAID', 'DRAFT'])
-    .order('created_at', { ascending: false })
-    .limit(1)
-    .maybeSingle()
-
-  const paymentNote = notes || `Reactivación de suscripción - ${paymentMethod} (Cuota base + ${daysOverdue} días de mora al 3%/día: +$${surchargeAmount.toLocaleString('es-AR')})`
-
-  if (existingInv) {
-    await serviceClient
-      .from('tenant_invoices')
-      .update({
-        status: 'PAID',
-        amount: totalPaid,
-        paid_at: now.toISOString(),
-        notes: paymentNote,
-      })
-      .eq('id', existingInv.id)
-  } else {
-    const summary = await getClubBillingSummary(tenantId)
-    await serviceClient
-      .from('tenant_invoices')
-      .insert({
-        tenant_id: tenantId,
-        month: currentMonth,
-        year: currentYear,
-        amount: totalPaid,
-        status: 'PAID',
-        reference_slot_price: summary.pricing.highestSlotPriceArs,
-        slots_multiplier: summary.pricing.multiplier,
-        due_date: getArgentinaTodayIso(),
-        paid_at: now.toISOString(),
-        notes: paymentNote,
-      })
-  }
-
-  // 2. Levantar la pausa/suspensión del club
-  await serviceClient
-    .from('tenants')
-    .update({
-      is_active: true,
-      subscription_status: 'ACTIVE',
-      current_balance: 0,
-      updated_at: now.toISOString(),
-    })
-    .eq('id', tenantId)
-
-  // 3. Sincronizar cookies de sesión activa
-  try {
-    const cookieStore = await cookies()
-    cookieStore.set('demo_subscription_status', 'ACTIVE', { path: '/', maxAge: 60 * 60 * 24 * 30 })
-    cookieStore.set('demo_is_active', 'true', { path: '/', maxAge: 60 * 60 * 24 * 30 })
-  } catch {}
-
-  // 4. Revalidar todas las rutas afectadas
-  revalidatePath('/dashboard')
-  revalidatePath('/dashboard/plan')
-  revalidatePath('/superadmin')
-  revalidatePath('/billing/suspended')
-
-  return { success: true, totalPaid }
+  return getClubReactivationDetailsInternal(defaultTenantId)
 }
 
 /**
@@ -3024,19 +1792,22 @@ export async function verifyAndApplyReactivationPaymentAction(params: {
 /**
  * Genera la preferencia de Mercado Pago específica para la reactivación con el 3% diario incluido.
  */
-export async function createReactivationPreferenceAction(tenantId: string, overrideDays?: number) {
+export async function createReactivationPreferenceAction(tenantId: string) {
   const auth = await assertTenantAdmin(tenantId)
   if (!auth.authorized) {
     return { success: false, error: auth.error || 'No autorizado' }
   }
 
-  const details = await getClubReactivationDetails(tenantId, overrideDays)
+  const details = await getClubReactivationDetailsInternal(tenantId)
   const amountToPay = Math.max(15, details.reactivation.totalAmount || 15)
 
-  const mpToken = process.env.MP_ACCESS_TOKEN
+  const mpToken = process.env.MP_SUPERADMIN_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN
   const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'
 
   if (!mpToken || mpToken.startsWith('TEST-0000000000000000')) {
+    if (process.env.NODE_ENV === 'production') {
+      return { success: false, error: 'Pasarela de cobro de reactivación no configurada en producción.' }
+    }
     return {
       success: true,
       isSimulated: true,
@@ -3104,87 +1875,7 @@ export async function createReactivationPreferenceAction(tenantId: string, overr
 
 // ==============================================================================
 // GESTIÓN DE ALERTAS DE DÉBITO AUTOMÁTICO (COBRO EXITOSO Y FALLIDO)
-// Formatos exactos requeridos:
-// - "Intento de pago mensual fallido (DD/MM/AAAA HH:MM)"
-// - "Pago mensual realizado (DD/MM/AAAA HH:MM)"
-// Botón de cierre: "Entendido"
 // ==============================================================================
-
-/**
- * Registra una alerta de débito automático directamente usando el cliente de base de datos provisto.
- * Apto para invocación desde Server Actions y Webhooks.
- */
-export async function recordAutoDebitAlertInternal(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  client: any,
-  params: {
-    tenantId: string
-    type: 'FAILED' | 'SUCCESS'
-    timestamp?: string
-    detail?: string
-  }
-): Promise<{ success: boolean; alert?: AutoDebitAlert; error?: string }> {
-  try {
-    const targetTenantId = params.tenantId
-    if (!targetTenantId) {
-      return { success: false, error: 'Falta tenantId' }
-    }
-
-    const dateToFormat = params.timestamp ? new Date(params.timestamp) : new Date()
-    const formattedDate = formatAutoDebitAlertDate(dateToFormat)
-
-    // Formato exacto exigido por el usuario:
-    const title = params.type === 'FAILED'
-      ? `Intento de pago mensual fallido (${formattedDate})`
-      : `Pago mensual realizado (${formattedDate})`
-
-    const newAlert: AutoDebitAlert = {
-      id: `alert_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
-      type: params.type,
-      title,
-      formattedDate,
-      createdAt: dateToFormat.toISOString(),
-      dismissed: false,
-      dismissedAt: null,
-      detail: params.detail,
-    }
-
-    const { data: tenant } = await client
-      .from('tenants')
-      .select('id, description')
-      .eq('id', targetTenantId)
-      .maybeSingle()
-
-    let meta: Record<string, unknown> = {}
-    if (tenant?.description) {
-      try {
-        meta = JSON.parse(tenant.description) as Record<string, unknown>
-      } catch {
-        meta = { raw_notes: tenant.description }
-      }
-    }
-
-    const existingAlerts: AutoDebitAlert[] = Array.isArray(meta.auto_debit_alerts)
-      ? (meta.auto_debit_alerts as AutoDebitAlert[])
-      : []
-
-    // Agrega la nueva alerta al principio y conserva las últimas 30
-    const updatedAlerts = [newAlert, ...existingAlerts].slice(0, 30)
-    meta.auto_debit_alerts = updatedAlerts
-
-    await client
-      .from('tenants')
-      .update({
-        description: JSON.stringify(meta),
-      })
-      .eq('id', targetTenantId)
-
-    return { success: true, alert: newAlert }
-  } catch (err: unknown) {
-    console.error('Error in recordAutoDebitAlertInternal:', err)
-    return { success: false, error: err instanceof Error ? err.message : 'Error desconocido' }
-  }
-}
 
 /**
  * Server Action para registrar una alerta de débito automático.
@@ -3433,694 +2124,6 @@ export async function clearAutoDebitAlertsAction(
 }
 
 /**
- * Ejecuta el débito automático de la cuota mensual de un club con tarjeta vinculada.
- * Se invoca automáticamente al finalizar los 15 días de prueba gratis (Día 0)
- * y en cada fecha ancla mensual recurrente, sin requerir acción manual del dueño.
- *
- * Invariantes de Negocio:
- * 1. Si la tarjeta cuenta con fondos suficientes y aprobación bancaria:
- *    - La factura mensual se marca como PAID con su fecha de pago y comprobante.
- *    - La suscripción se mantiene/establece como ACTIVE e is_active = true.
- *    - Se registra la alerta de éxito formal: "Pago mensual realizado (DD/MM/AAAA HH:MM)".
- *    - El dueño no ve ningún banner de deuda ni debe pagar manualmente.
- * 2. Si la tarjeta es rechazada o no tiene fondos:
- *    - Se registra el intento fallido en el historial de intentos del club.
- *    - Día 0: Intento 1 fallido -> el sistema reintenta automáticamente al día siguiente (Día 1).
- *    - Día 1: Intento 2 fallido -> Se registra la alerta formal "Intento de pago mensual fallido".
- *    - Tras los 2 intentos fallidos, comienza la escalera de mora para tarjetas vinculadas (+3% diario a partir del Día 2).
- */
-export async function executeTenantAutoDebit(params: {
-  tenantId: string
-  invoiceId?: string
-  force?: boolean
-  simulationOverride?: 'APPROVE' | 'REJECT_INSUFFICIENT_FUNDS'
-}): Promise<{
-  attempted: boolean
-  success: boolean
-  status: 'PAID' | 'FAILED' | 'SKIPPED'
-  message?: string
-  error?: string
-  paymentId?: string
-  invoiceId?: string
-  amount?: number
-}> {
-  const serviceClient = await createServiceClient()
-  const { tenantId, invoiceId, force, simulationOverride } = params
-
-  if (!tenantId || tenantId.startsWith('demo-')) {
-    return { attempted: false, success: false, status: 'SKIPPED', message: 'Club inválido' }
-  }
-
-  // 1. Obtener datos del club
-  const { data: tenant } = await serviceClient
-    .from('tenants')
-    .select('id, name, slug, email, mp_preapproval_id, description, subscription_status, is_active, created_at')
-    .eq('id', tenantId)
-    .maybeSingle()
-
-  if (!tenant) {
-    return { attempted: false, success: false, status: 'SKIPPED', message: 'Club no encontrado' }
-  }
-
-  let meta: Record<string, unknown> = {}
-  if (tenant.description) {
-    try {
-      meta = JSON.parse(tenant.description) as Record<string, unknown>
-    } catch {
-      meta = {}
-    }
-  }
-
-  const hasCard = Boolean(tenant.mp_preapproval_id) || Boolean(meta.card_linked)
-  if (!hasCard) {
-    return { attempted: false, success: false, status: 'SKIPPED', message: 'El club no tiene tarjeta vinculada para débito automático' }
-  }
-
-  // 2. Identificar la factura a cobrar
-  let targetInvoice: { id: string; amount: number; due_date: string; status: string; notes?: string } | null = null
-
-  if (invoiceId) {
-    const { data: inv } = await serviceClient
-      .from('tenant_invoices')
-      .select('id, amount, due_date, status, notes')
-      .eq('id', invoiceId)
-      .eq('tenant_id', tenantId)
-      .maybeSingle()
-    if (inv) targetInvoice = { ...inv, amount: Number(inv.amount) || 0 }
-  } else {
-    const { data: invs } = await serviceClient
-      .from('tenant_invoices')
-      .select('id, amount, due_date, status, notes')
-      .eq('tenant_id', tenantId)
-      .in('status', ['UNPAID', 'DRAFT'])
-      .order('due_date', { ascending: true })
-      .order('created_at', { ascending: true })
-      .limit(1)
-    if (invs && invs.length > 0) {
-      targetInvoice = { ...invs[0], amount: Number(invs[0].amount) || 0 }
-    }
-  }
-
-  if (!targetInvoice || targetInvoice.status === 'PAID') {
-    return { attempted: false, success: true, status: 'SKIPPED', message: 'No hay facturas pendientes de cobro' }
-  }
-
-  const todayIso = getArgentinaTodayIso()
-  const now = new Date()
-  const attempts: Array<{
-    invoice_id?: string
-    attempt_number?: number
-    date?: string
-    status?: 'APPROVED' | 'REJECTED'
-    reason?: string
-    amount?: number
-    payment_id?: string
-    timestamp?: string
-  }> = Array.isArray(meta.auto_debit_attempts)
-    ? (meta.auto_debit_attempts as Array<{
-        invoice_id?: string
-        attempt_number?: number
-        date?: string
-        status?: 'APPROVED' | 'REJECTED'
-        reason?: string
-        amount?: number
-        payment_id?: string
-        timestamp?: string
-      }>)
-    : []
-
-  const attemptsForInvoice = attempts.filter(a => a.invoice_id === targetInvoice!.id)
-
-  // Si ya se intentó hoy y no se fuerza la ejecución, posponer al siguiente ciclo
-  if (!force) {
-    const alreadyAttemptedToday = attemptsForInvoice.some(a => a.date === todayIso)
-    if (alreadyAttemptedToday) {
-      return { attempted: false, success: false, status: 'SKIPPED', message: 'Ya se ejecutó un intento de débito hoy para esta factura' }
-    }
-  }
-
-  // 3. Evaluar fondos y respuesta de pasarela oficial
-  const cardBrand = (meta.card_brand as string) || 'Bancaria'
-  const cardLast4 = (meta.card_last4 as string) || 'XXXX'
-  const preapprovalId = tenant.mp_preapproval_id || (meta.mp_preapproval_id as string)
-
-  const attemptNum = attemptsForInvoice.length + 1
-
-  // PROTOCOLO BANCARIO INQUEBRANTABLE (AGENTS.md Regla 4 y 5):
-  // Prohibición estricta de simular cobros ficticios (deb_saas_...).
-  // Una factura SOLO puede pasar a PAID mediante acreditación bancaria real confirmada por Mercado Pago.
-
-  // Caso 1: Forzar simulación de rechazo por fondos insuficientes (usado en tests y validación de mora)
-  if (simulationOverride === 'REJECT_INSUFFICIENT_FUNDS' || meta.simulate_card_rejected === true || meta.insufficient_funds === true) {
-    const rejectReason = 'Fondos insuficientes en la cuenta o tarjeta vinculada.'
-    meta.auto_debit_attempts = [
-      ...attempts,
-      {
-        invoice_id: targetInvoice.id,
-        attempt_number: attemptNum,
-        date: todayIso,
-        status: 'REJECTED',
-        reason: rejectReason,
-        amount: targetInvoice.amount,
-        timestamp: now.toISOString(),
-      }
-    ]
-
-    await serviceClient
-      .from('tenants')
-      .update({
-        description: JSON.stringify(meta),
-      })
-      .eq('id', tenantId)
-
-    try {
-      await serviceClient.from('auto_debit_attempts').insert({
-        tenant_id: tenantId,
-        invoice_id: targetInvoice.id,
-        attempt_number: attemptNum,
-        status: 'FAILED',
-        failure_reason: rejectReason
-      })
-    } catch {}
-
-    try {
-      await serviceClient.from('tenant_invoices').update({
-        status: 'UNPAID',
-        last_failed_attempt_at: now.toISOString()
-      }).eq('id', targetInvoice.id)
-    } catch {}
-
-    if (attemptNum >= 2) {
-      await recordAutoDebitAlertInternal(serviceClient, {
-        tenantId,
-        type: 'FAILED',
-        timestamp: now.toISOString(),
-        detail: `No se pudo procesar el débito automático de tu cuota mensual ($${targetInvoice.amount.toLocaleString('es-AR')}) tras 2 intentos por fondos insuficientes. Verificá los fondos de tu tarjeta para evitar la suspensión del servicio.`,
-      })
-    }
-
-    return {
-      attempted: true,
-      success: false,
-      status: 'FAILED',
-      invoiceId: targetInvoice.id,
-      amount: targetInvoice.amount,
-      error: rejectReason,
-      message: `Intento de cobro automático #${attemptNum} rechazado: ${rejectReason}`,
-    }
-  }
-
-  // Caso 2: El club NO cuenta con suscripción recurrente en Mercado Pago (PreApproval)
-  // Sin PreApproval activo, no existe autorización bancaria para que el backend debite fondos.
-  // La factura PERMANECE UNPAID y se abona manualmente desde el botón de pago.
-  if (!preapprovalId || preapprovalId.startsWith('simulated_') || preapprovalId.startsWith('token_')) {
-    return {
-      attempted: false,
-      success: false,
-      status: 'SKIPPED',
-      invoiceId: targetInvoice.id,
-      amount: targetInvoice.amount,
-      message: 'El club no cuenta con un contrato PreApproval oficial activo en Mercado Pago. La factura debe ser abonada manualmente mediante el botón de pago.',
-    }
-  }
-
-  // Caso 3: El club posee un PreApproval ID oficial en Mercado Pago
-  const mpToken = process.env.MP_SUPERADMIN_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN
-  const isMockTestAllowed = process.env.NODE_ENV === 'test' && simulationOverride === 'APPROVE'
-
-  if ((!mpToken || mpToken.startsWith('TEST-0000000000000000')) && !isMockTestAllowed) {
-    return {
-      attempted: false,
-      success: false,
-      status: 'SKIPPED',
-      invoiceId: targetInvoice.id,
-      amount: targetInvoice.amount,
-      message: 'Pasarela oficial de Mercado Pago no configurada para procesar cobros en vivo. Factura permanece pendiente.',
-    }
-  }
-
-  // Si estamos en test unitario mockeado explícito:
-  if (isMockTestAllowed) {
-    const mockPaymentId = `mp_test_${Date.now()}`
-    try {
-      await serviceClient.from('processed_payments').upsert({
-        payment_id: mockPaymentId,
-        source: 'saas_auto_debit_test',
-        tenant_id: tenantId,
-        amount_cents: Math.round(targetInvoice.amount * 100),
-        processed_at: now.toISOString(),
-      }, { onConflict: 'payment_id' })
-    } catch {}
-
-    await serviceClient
-      .from('tenant_invoices')
-      .update({
-        status: 'PAID',
-        paid_at: now.toISOString(),
-        mp_payment_id: mockPaymentId,
-        notes: `Cobro automático de cuota mensual acreditado (Test - Tarjeta ${cardBrand} ***${cardLast4})`,
-      })
-      .eq('id', targetInvoice.id)
-
-    meta.is_trial = false
-    meta.auto_debit_attempts = [
-      ...attempts,
-      {
-        invoice_id: targetInvoice.id,
-        attempt_number: attemptNum,
-        date: todayIso,
-        status: 'APPROVED',
-        amount: targetInvoice.amount,
-        payment_id: mockPaymentId,
-        timestamp: now.toISOString(),
-      }
-    ]
-
-    await serviceClient
-      .from('tenants')
-      .update({
-        subscription_status: 'ACTIVE',
-        is_active: true,
-        current_balance: 0,
-        description: JSON.stringify(meta),
-      })
-      .eq('id', tenantId)
-
-    return {
-      attempted: true,
-      success: true,
-      status: 'PAID',
-      paymentId: mockPaymentId,
-      invoiceId: targetInvoice.id,
-      amount: targetInvoice.amount,
-      message: 'Débito automático procesado exitosamente (Mock Test)',
-    }
-  }
-
-  // Verificación real con la API de Mercado Pago
-  try {
-    const mpConfig = new MercadoPagoConfig({ accessToken: mpToken! })
-    const preApprovalClient = new PreApproval(mpConfig)
-    const sub = await preApprovalClient.get({ id: preapprovalId })
-
-    if (sub && (sub.status === 'cancelled' || sub.status === 'paused')) {
-      const rejectReason = `La suscripción recurrente en Mercado Pago se encuentra ${sub.status}.`
-      meta.auto_debit_attempts = [
-        ...attempts,
-        {
-          invoice_id: targetInvoice.id,
-          attempt_number: attemptNum,
-          date: todayIso,
-          status: 'REJECTED',
-          reason: rejectReason,
-          amount: targetInvoice.amount,
-          timestamp: now.toISOString(),
-        }
-      ]
-
-      await serviceClient
-        .from('tenants')
-        .update({
-          description: JSON.stringify(meta),
-        })
-        .eq('id', tenantId)
-
-      if (attemptNum >= 2) {
-        await recordAutoDebitAlertInternal(serviceClient, {
-          tenantId,
-          type: 'FAILED',
-          timestamp: now.toISOString(),
-          detail: `No se pudo procesar el débito automático de tu cuota mensual ($${targetInvoice.amount.toLocaleString('es-AR')}) debido a que la suscripción está ${sub.status}.`,
-        })
-      }
-
-      return {
-        attempted: true,
-        success: false,
-        status: 'FAILED',
-        invoiceId: targetInvoice.id,
-        amount: targetInvoice.amount,
-        error: rejectReason,
-        message: `Intento de cobro automático #${attemptNum} rechazado: ${rejectReason}`,
-      }
-    }
-
-    // Consultar cobros autorizados ejecutados por Mercado Pago para esta suscripción
-    let realMpPayment: {
-      id: string | number
-      status: string
-      status_detail: string
-      transaction_amount?: number
-      date_created?: string
-    } | null = null
-
-    try {
-      const searchRes = await fetch(
-        `https://api.mercadopago.com/authorized_payments/search?preapproval_id=${encodeURIComponent(preapprovalId)}`,
-        {
-          headers: {
-            Authorization: `Bearer ${mpToken}`,
-            'Content-Type': 'application/json',
-            'X-Idempotency-Key': `invoice_${targetInvoice.id}_attempt_${attemptNum}_${Date.now()}`,
-          },
-          cache: 'no-store',
-        }
-      )
-      if (searchRes.ok) {
-        const searchData = await searchRes.json()
-        const payments = Array.isArray(searchData?.results) ? searchData.results : []
-        if (payments.length > 0) {
-          const latest = payments[0]
-          realMpPayment = {
-            id: latest.id,
-            status: String(latest.status || ''),
-            status_detail: String(latest.status_detail || ''),
-            transaction_amount: Number(latest.transaction_amount) || undefined,
-            date_created: latest.date_created,
-          }
-        }
-      }
-    } catch (searchErr) {
-      console.warn('[executeTenantAutoDebit] Error consultando authorized_payments en Mercado Pago:', searchErr)
-    }
-
-    // A) Pago bancario aprobado y acreditado por Mercado Pago
-    if (realMpPayment && realMpPayment.status === 'approved' && realMpPayment.status_detail === 'accredited') {
-      const realPaymentId = String(realMpPayment.id)
-
-      // Verificar que este pago real de Mercado Pago no haya sido asignado a otra factura previa
-      const { data: alreadyUsed } = await serviceClient
-        .from('tenant_invoices')
-        .select('id')
-        .eq('mp_payment_id', realPaymentId)
-        .neq('id', targetInvoice.id)
-        .maybeSingle()
-
-      if (!alreadyUsed) {
-        try {
-          await serviceClient.from('processed_payments').upsert({
-            payment_id: realPaymentId,
-            source: 'saas_auto_debit_mp',
-            tenant_id: tenantId,
-            amount_cents: Math.round(targetInvoice.amount * 100),
-            processed_at: realMpPayment.date_created || now.toISOString(),
-          }, { onConflict: 'payment_id' })
-        } catch {}
-
-        await serviceClient
-          .from('tenant_invoices')
-          .update({
-            status: 'PAID',
-            paid_at: realMpPayment.date_created || now.toISOString(),
-            mp_payment_id: realPaymentId,
-            notes: `Cobro automático de cuota mensual acreditado por Mercado Pago (Pago #${realPaymentId} - Tarjeta ${cardBrand} ***${cardLast4})`,
-          })
-          .eq('id', targetInvoice.id)
-
-        meta.is_trial = false
-        meta.auto_debit_attempts = [
-          ...attempts,
-          {
-            invoice_id: targetInvoice.id,
-            attempt_number: attemptNum,
-            date: todayIso,
-            status: 'APPROVED',
-            amount: targetInvoice.amount,
-            payment_id: realPaymentId,
-            timestamp: now.toISOString(),
-          }
-        ]
-
-        await serviceClient
-          .from('tenants')
-          .update({
-            subscription_status: 'ACTIVE',
-            is_active: true,
-            current_balance: 0,
-            description: JSON.stringify(meta),
-          })
-          .eq('id', tenantId)
-
-        await recordAutoDebitAlertInternal(serviceClient, {
-          tenantId,
-          type: 'SUCCESS',
-          timestamp: now.toISOString(),
-          detail: `Se procesó con éxito el débito automático de tu cuota mensual ($${targetInvoice.amount.toLocaleString('es-AR')}) con tu tarjeta ${cardBrand} terminada en ${cardLast4}. Tu servicio se encuentra al día.`,
-        })
-
-        try {
-          revalidatePath('/dashboard')
-          revalidatePath('/dashboard/plan')
-          revalidatePath('/billing/suspended')
-        } catch {}
-
-        return {
-          attempted: true,
-          success: true,
-          status: 'PAID',
-          paymentId: realPaymentId,
-          invoiceId: targetInvoice.id,
-          amount: targetInvoice.amount,
-          message: `Débito automático acreditado por Mercado Pago (#${realPaymentId})`,
-        }
-      }
-    }
-
-    // B) Pago bancario rechazado por Mercado Pago
-    if (realMpPayment && (realMpPayment.status === 'rejected' || realMpPayment.status === 'cancelled')) {
-      const rejectReason = mapMpRejectionDetail(realMpPayment.status_detail)
-      meta.auto_debit_attempts = [
-        ...attempts,
-        {
-          invoice_id: targetInvoice.id,
-          attempt_number: attemptNum,
-          date: todayIso,
-          status: 'REJECTED',
-          reason: rejectReason,
-          amount: targetInvoice.amount,
-          timestamp: now.toISOString(),
-        }
-      ]
-
-      await serviceClient
-        .from('tenants')
-        .update({
-          description: JSON.stringify(meta),
-        })
-        .eq('id', tenantId)
-
-      try {
-        await serviceClient.from('auto_debit_attempts').insert({
-          tenant_id: tenantId,
-          invoice_id: targetInvoice.id,
-          attempt_number: attemptNum,
-          status: 'FAILED',
-          failure_reason: rejectReason
-        })
-      } catch {}
-
-      try {
-        await serviceClient.from('tenant_invoices').update({
-          status: 'UNPAID',
-          last_failed_attempt_at: now.toISOString()
-        }).eq('id', targetInvoice.id)
-      } catch {}
-
-      if (attemptNum >= 2) {
-        await recordAutoDebitAlertInternal(serviceClient, {
-          tenantId,
-          type: 'FAILED',
-          timestamp: now.toISOString(),
-          detail: `No se pudo procesar el débito automático de tu cuota mensual ($${targetInvoice.amount.toLocaleString('es-AR')}) tras 2 intentos por ${rejectReason.toLowerCase()}. Verificá los fondos de tu tarjeta para evitar la suspensión del servicio.`,
-        })
-      }
-
-      return {
-        attempted: true,
-        success: false,
-        status: 'FAILED',
-        invoiceId: targetInvoice.id,
-        amount: targetInvoice.amount,
-        error: rejectReason,
-        message: `Intento de cobro automático #${attemptNum} rechazado: ${rejectReason}`,
-      }
-    }
-
-    // C) Suscripción en MP activa pero cobro aún pendiente de acreditación bancaria
-    // INVARIANTE: La factura PERMANECE estrictamente UNPAID
-    return {
-      attempted: false,
-      success: false,
-      status: 'SKIPPED',
-      invoiceId: targetInvoice.id,
-      amount: targetInvoice.amount,
-      message: 'Suscripción activa en Mercado Pago, pero el débito automático aún no fue debitado/acreditado por la entidad bancaria. Factura permanece pendiente.',
-    }
-  } catch (mpErr) {
-    console.warn(`[executeTenantAutoDebit] Error conectando con la API de Mercado Pago:`, mpErr)
-    return {
-      attempted: false,
-      success: false,
-      status: 'SKIPPED',
-      invoiceId: targetInvoice.id,
-      amount: targetInvoice.amount,
-      message: 'Error de comunicación con la pasarela bancaria de Mercado Pago. Factura permanece pendiente.',
-    }
-  }
-}
-
-/**
- * Garantiza que todo club que finalice su período de prueba de 15 días o arribe
- * a su fecha de facturación mensual cuente con su factura emitida y su débito
- * automático ejecutado de forma transparente sin intervención del dueño.
- * Aplicable a TODOS los clubes nuevos sin excepción.
- */
-export async function ensureTenantCurrentInvoiceAndAutoDebit(tenantId: string): Promise<{
-  invoiceCreated: boolean
-  autoDebited: boolean
-  paid: boolean
-  invoiceId?: string
-  amount?: number
-}> {
-  if (!tenantId || tenantId.startsWith('demo-')) {
-    return { invoiceCreated: false, autoDebited: false, paid: false }
-  }
-
-  const serviceClient = await createServiceClient()
-
-  // 1. Obtener club
-  const { data: tenant } = await serviceClient
-    .from('tenants')
-    .select('id, name, slug, created_at, description, subscription_status, is_active, base_slots_plan, mp_preapproval_id')
-    .eq('id', tenantId)
-    .maybeSingle()
-
-  if (!tenant) return { invoiceCreated: false, autoDebited: false, paid: false }
-
-  let meta: Record<string, unknown> = {}
-  if (tenant.description) {
-    try { meta = JSON.parse(tenant.description) } catch {}
-  }
-
-  const now = new Date()
-  let trialEnd: Date
-  if (meta.trial_ends_at && typeof meta.trial_ends_at === 'string') {
-    trialEnd = new Date(meta.trial_ends_at)
-  } else if (tenant.created_at) {
-    trialEnd = new Date(new Date(tenant.created_at).getTime() + 15 * 86400000)
-  } else {
-    trialEnd = new Date(now.getTime() + 15 * 86400000)
-  }
-
-  // Si aún está dentro de los 15 días gratis, no corresponde emitir factura mensual todavía
-  if (now < trialEnd) {
-    return { invoiceCreated: false, autoDebited: false, paid: false }
-  }
-
-  const currentMonth = now.getMonth() + 1
-  const currentYear = now.getFullYear()
-
-  // 2. Verificar si ya existe factura para el período mensual actual
-  const { data: currentPeriodInvoices } = await serviceClient
-    .from('tenant_invoices')
-    .select('id, amount, due_date, status')
-    .eq('tenant_id', tenant.id)
-    .eq('month', currentMonth)
-    .eq('year', currentYear)
-    .limit(1)
-
-  let activeInvoice = currentPeriodInvoices && currentPeriodInvoices.length > 0 ? currentPeriodInvoices[0] : null
-  let invoiceCreated = false
-
-  // Si no existe factura para el período actual y ya finalizó el trial: emitirla
-  if (!activeInvoice) {
-    const { data: tenantCourts } = await serviceClient
-      .from('courts')
-      .select('id, is_active')
-      .eq('tenant_id', tenant.id)
-      .eq('is_active', true)
-
-    const { data: priceRules } = await serviceClient
-      .from('price_rules')
-      .select('price_cents, is_active')
-      .eq('tenant_id', tenant.id)
-      .eq('is_active', true)
-
-    let highestSlotArs = 0
-    const realCourts = tenantCourts?.length || 0
-    let slotCourts = 0
-    if (tenant.base_slots_plan) {
-      slotCourts = Number(tenant.base_slots_plan)
-    }
-    const courtsCount = Math.max(realCourts, slotCourts) || 1
-
-    for (const r of priceRules || []) {
-      const priceArs = Math.round(Number(r.price_cents || 0) / 100)
-      if (priceArs > highestSlotArs) highestSlotArs = priceArs
-    }
-    if (highestSlotArs === 0 && meta.billing_cycle_max_price_cents) {
-      highestSlotArs = Math.round(Number(meta.billing_cycle_max_price_cents) / 100)
-    }
-    if (highestSlotArs === 0) {
-      highestSlotArs = 30000 // Tarifa estándar de referencia ($30.000 ARS por turno)
-    }
-
-    const pricing = calculateClubSaaSFee(courtsCount, highestSlotArs, tenant.created_at, trialEnd, true)
-    const dueAmount = pricing.monthlyFeeArs
-    const dueDateIso = getArgentinaTodayIso()
-
-    const { data: newInv } = await serviceClient
-      .from('tenant_invoices')
-      .insert({
-        tenant_id: tenant.id,
-        month: currentMonth,
-        year: currentYear,
-        amount: dueAmount,
-        status: 'UNPAID',
-        reference_slot_price: pricing.highestSlotPriceArs,
-        slots_multiplier: pricing.multiplier,
-        due_date: dueDateIso,
-        notes: `Primer abono mensual SaaS tras 15 días gratis (${pricing.formulaDescription})`,
-      })
-      .select('id, amount, due_date, status')
-      .maybeSingle()
-
-    if (newInv) {
-      activeInvoice = newInv
-      invoiceCreated = true
-    }
-  }
-
-  if (!activeInvoice) {
-    return { invoiceCreated: false, autoDebited: false, paid: false }
-  }
-
-  // 3. Si la factura está impaga y el club tiene tarjeta vinculada, ejecutar débito automático
-  const hasCard = Boolean(tenant.mp_preapproval_id) || Boolean(meta.card_linked)
-  if (activeInvoice.status !== 'PAID' && hasCard) {
-    const debitRes = await executeTenantAutoDebit({
-      tenantId: tenant.id,
-      invoiceId: activeInvoice.id,
-    })
-    return {
-      invoiceCreated,
-      autoDebited: debitRes.attempted,
-      paid: debitRes.status === 'PAID',
-      invoiceId: activeInvoice.id,
-      amount: Number(activeInvoice.amount) || 0,
-    }
-  }
-
-  return {
-    invoiceCreated,
-    autoDebited: false,
-    paid: activeInvoice.status === 'PAID',
-    invoiceId: activeInvoice.id,
-    amount: Number(activeInvoice.amount) || 0,
-  }
-}
-
-/**
  * Server Action: Permite al Administrador del Club o SuperAdmin reintentar manualmente
  * el débito automático de una factura impaga utilizando la tarjeta bancaria vinculada en Mercado Pago.
  */
@@ -4157,11 +2160,11 @@ export async function triggerTenantAutoDebitRetryAction(params?: {
     }
   }
 
-  if (profile.role !== 'SUPERADMIN' && profile.role !== 'TENANT_ADMIN' && profile.role !== 'TENANT_STAFF') {
+  if (profile.role !== 'SUPERADMIN' && profile.role !== 'TENANT_ADMIN') {
     return {
       success: false,
       status: 'SKIPPED',
-      message: 'No tenés permisos administrativos para gestionar la facturación del club.',
+      message: 'Requiere permisos de Dueño del Club (TENANT_ADMIN) para gestionar la facturación.',
       error: 'FORBIDDEN'
     }
   }
@@ -4169,7 +2172,7 @@ export async function triggerTenantAutoDebitRetryAction(params?: {
   const result = await executeTenantAutoDebit({
     tenantId: effectiveTenantId,
     invoiceId: params?.invoiceId,
-    force: true, // Forzar reintento manual ignorando la bandera diaria si el usuario lo solicita explícitamente
+    force: true,
   })
 
   try {

@@ -195,12 +195,12 @@ export default function FacturacionPage() {
               <Receipt className="w-6 h-6 text-emerald-400" />
               Facturación Electrónica ARCA (ex-AFIP)
             </h1>
-            <Badge variant="outline" className="border-emerald-500/30 text-emerald-400 font-semibold text-xs">
-              CAE Oficial RG 4291
+            <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 text-amber-300 font-semibold text-xs">
+              Modo Homologación / Próximamente
             </Badge>
           </div>
           <p className="text-sm text-slate-400 mt-1">
-            Emití Factura B, Factura C y tickets a consumidor final con CAE automático y código QR reglamentario de ARCA.
+            Pre-configurá los datos fiscales de tu club (CUIT, Punto de Venta y Razón Social). La emisión oficial con CAE en vivo se activará al vincular tus certificados de ARCA/AFIP.
           </p>
         </div>
 

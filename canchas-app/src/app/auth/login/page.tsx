@@ -174,6 +174,14 @@ function LoginForm() {
               className="w-full h-12 px-4 rounded-xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-950/80 text-slate-900 dark:text-white placeholder:text-slate-400 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-500 focus:bg-white dark:focus:bg-slate-950 transition-all"
               required
             />
+            <div className="flex justify-end pt-1">
+              <Link
+                href="/auth/forgot-password"
+                className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline transition-colors"
+              >
+                ¿Olvidaste tu contraseña?
+              </Link>
+            </div>
           </div>
 
           {/* Mensaje de Error */}

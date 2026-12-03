@@ -25,8 +25,12 @@ import { DEFAULT_CLUB_SCHEDULE, type ClubScheduleConfig, formatScheduleHours } f
 import { getArgentinaTimeStr, getArgentinaTodayIso, parseArgentinaDate, cleanNoteForDisplay, isAbonoBooking } from '@/lib/utils'
 import { getVenueBookings } from '@/config/venues-data'
 import { getMaxCourtsAllowedForPlan, COURT_LIMIT_EXCEEDED_MESSAGE, type SaaSPlanId } from '@/config/saas-plans'
-import { syncPreapprovalAmountIfNeeded } from '@/actions/saas-billing.actions'
+import { syncPreapprovalAmountIfNeeded } from '@/lib/billing/saas-billing-internal.server'
 import { advanceWaitlistCascade } from '@/actions/waitlist.actions'
+import {
+  getCachedCalendarBookings,
+  setCachedCalendarBookings,
+} from '@/lib/cache/server-caches.server'
 
 // ─── NORMALIZADORES DE ENUMS POSTGRESQL ───────────────────────────────────────
 
@@ -68,7 +72,7 @@ export interface ClubCourtItem {
 
 const clubCourtsCache = new Map<string, { data: ClubCourtItem[]; expiresAt: number }>()
 
-export async function invalidateClubCourtsCache(tenantId?: string | null) {
+function invalidateClubCourtsCache(tenantId?: string | null) {
   if (tenantId) {
     clubCourtsCache.delete(tenantId)
   } else {
@@ -80,6 +84,9 @@ export async function getClubCourts(tenantId?: string | null): Promise<ClubCourt
   try {
     const effectiveTenantId = await resolveEffectiveTenantId(tenantId)
     if (!effectiveTenantId) return []
+
+    const auth = await assertTenantMember(effectiveTenantId)
+    if (!auth.authorized) return []
 
     const cached = clubCourtsCache.get(effectiveTenantId)
     if (cached && cached.expiresAt > Date.now()) {
@@ -279,8 +286,8 @@ export async function updateCourt(courtId: string, payload: Partial<{
     return { success: false, error: 'Cancha no encontrada.' }
   }
 
-  // 2. Validar que el usuario tenga permisos sobre este club específico
-  const auth = await assertTenantMember(court.tenant_id)
+  // 2. Validar que el usuario sea administrador de este club específico
+  const auth = await assertTenantAdmin(court.tenant_id)
   if (!auth.authorized) {
     return { success: false, error: auth.error || 'Sin permisos para editar canchas de este club.' }
   }
@@ -546,38 +553,20 @@ export interface CalendarBookingItem {
   }
 }
 
-const calendarBookingsCache = new Map<string, { data: CalendarBookingItem[]; expiresAt: number }>()
-
-export async function invalidateCalendarBookingsCache(tenantId?: string | null, dateIso?: string | null) {
-  if (!tenantId) {
-    calendarBookingsCache.clear()
-    return
-  }
-  if (dateIso) {
-    calendarBookingsCache.delete(`${tenantId}_${dateIso}`)
-  } else {
-    for (const key of calendarBookingsCache.keys()) {
-      if (key.startsWith(`${tenantId}_`)) {
-        calendarBookingsCache.delete(key)
-      }
-    }
-  }
-}
-
 export async function getCalendarBookings(tenantId: string | null | undefined, dateIso: string): Promise<CalendarBookingItem[]> {
   try {
     const effectiveTenantId = await resolveEffectiveTenantId(tenantId)
     if (!effectiveTenantId) return []
 
-    // Revisar caché en memoria (TTL de 20 segundos) para evitar saturar Supabase con polling
-    const cacheKey = `${effectiveTenantId}_${dateIso}`
-    const cached = calendarBookingsCache.get(cacheKey)
-    if (cached && Date.now() < cached.expiresAt) {
-      return cached.data
-    }
-
     const auth = await assertTenantMember(effectiveTenantId)
     if (!auth.authorized) return []
+
+    // Revisar caché en memoria (TTL de 20 segundos) para evitar saturar Supabase con polling
+    const cacheKey = `${effectiveTenantId}_${dateIso}`
+    const cached = getCachedCalendarBookings<CalendarBookingItem[]>(cacheKey)
+    if (cached) {
+      return cached
+    }
 
     const supabase = await createServiceClient()
     const startOfDay = new Date(`${dateIso}T00:00:00-03:00`).toISOString()
@@ -760,7 +749,7 @@ export async function getCalendarBookings(tenantId: string | null | undefined, d
     })
 
     // Guardar en caché con expiración a los 20 segundos
-    calendarBookingsCache.set(cacheKey, { data: mapped, expiresAt: Date.now() + 20_000 })
+    setCachedCalendarBookings(cacheKey, mapped, 20_000)
     return mapped
   } catch (err) {
     console.warn('[getCalendarBookings] Fallback por excepción:', err)
@@ -770,10 +759,25 @@ export async function getCalendarBookings(tenantId: string | null | undefined, d
 
 // ─── REGLAS DE PRECIOS ────────────────────────────────────────────────────────
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const priceRulesCache = new Map<string, { data: any[]; expiresAt: number }>()
+interface CachedPriceRuleItem {
+  id: string
+  tenant_id: string
+  court_id: string | null
+  name: string | null
+  day_of_week: number[] | null
+  days_of_week: number[]
+  time_from: string
+  time_to: string
+  price_cents: number
+  price_ars: number
+  priority: number | null
+  is_active: boolean | null
+  courts: { name: string; sport: string } | { name: string; sport: string }[] | null
+}
 
-export async function invalidatePriceRulesCache(tenantId?: string | null) {
+const priceRulesCache = new Map<string, { data: CachedPriceRuleItem[]; expiresAt: number }>()
+
+async function invalidatePriceRulesCache(tenantId?: string | null) {
   if (tenantId) {
     priceRulesCache.delete(tenantId)
   } else {
@@ -786,14 +790,14 @@ export async function getClubPriceRules(tenantId?: string | null) {
     const effectiveTenantId = await resolveEffectiveTenantId(tenantId)
     if (!effectiveTenantId) return []
 
+    const auth = await assertTenantMember(effectiveTenantId)
+    if (!auth.authorized) return []
+
     // Cache en memoria para respuestas ultra-rápidas (0ms)
     const cached = priceRulesCache.get(effectiveTenantId)
     if (cached && cached.expiresAt > Date.now()) {
       return cached.data
     }
-
-    const auth = await assertTenantMember(effectiveTenantId)
-    if (!auth.authorized) return []
 
     const supabase = await createServiceClient()
     const { data, error } = await supabase
@@ -899,7 +903,20 @@ export async function createPriceRule(payload: {
   const selectedSport = payload.sport || (payload.court_id?.startsWith('sport:') ? payload.court_id.replace('sport:', '') : null)
 
   if (payload.court_id && !payload.court_id.startsWith('sport:')) {
-    targetCourtIds = [payload.court_id]
+    const { data: targetCourt } = await supabase
+      .from('courts')
+      .select('id')
+      .eq('id', payload.court_id)
+      .eq('tenant_id', effectiveTenantId)
+      .maybeSingle()
+
+    if (!targetCourt) {
+      return {
+        success: false,
+        error: 'La cancha seleccionada no pertenece a este club o no existe.',
+      }
+    }
+    targetCourtIds = [targetCourt.id]
   } else if (selectedSport) {
     const { data: clubCourts } = await supabase
       .from('courts')
@@ -1178,6 +1195,7 @@ export async function deletePriceRule(ruleId: string, tenantId?: string | null) 
         .from('bookings')
         .update({ price_rule_id: null })
         .eq('price_rule_id', ruleId)
+        .eq('tenant_id', effectiveTenantId)
     } catch {}
 
     const { error } = await supabase
@@ -1449,7 +1467,7 @@ export async function applyBulkInflationPriceAdjustment(
 const scheduleMemoryCache = new Map<string, { config: ClubScheduleConfig; expiresAt: number }>()
 const tenantMetaCache = new Map<string, { meta: Record<string, unknown>; expiresAt: number }>()
 
-export async function invalidateTenantMetaCache(tenantId?: string | null) {
+async function invalidateTenantMetaCache(tenantId?: string | null) {
   if (tenantId) {
     tenantMetaCache.delete(tenantId)
     scheduleMemoryCache.delete(tenantId)
@@ -2155,23 +2173,19 @@ export interface TenantClubInfo {
 
 const tenantClubInfoCache = new Map<string, { data: TenantClubInfo; expiresAt: number }>()
 
-export async function invalidateTenantClubInfoCache(tenantId?: string | null) {
-  if (tenantId) {
-    tenantClubInfoCache.delete(tenantId)
-  } else {
-    tenantClubInfoCache.clear()
-  }
-}
-
 export async function getTenantClubInfo(tenantId?: string | null): Promise<TenantClubInfo | null> {
   try {
     const effectiveTenantId = await resolveEffectiveTenantId(tenantId)
-    const targetId = effectiveTenantId || tenantId
-    if (!targetId) {
+    if (!effectiveTenantId) {
       return null
     }
 
-    const cached = tenantClubInfoCache.get(targetId)
+    const auth = await assertTenantMember(effectiveTenantId)
+    if (!auth.authorized) {
+      return null
+    }
+
+    const cached = tenantClubInfoCache.get(effectiveTenantId)
     if (cached && cached.expiresAt > Date.now()) {
       return cached.data
     }
@@ -2180,7 +2194,7 @@ export async function getTenantClubInfo(tenantId?: string | null): Promise<Tenan
     const { data: tenant, error } = await supabase
       .from('tenants')
       .select('id, name, slug, bank_alias, bank_cbu, phone_whatsapp')
-      .eq('id', targetId)
+      .eq('id', effectiveTenantId)
       .maybeSingle()
 
     if (error || !tenant) {
@@ -2209,7 +2223,7 @@ export async function getTenantClubInfo(tenantId?: string | null): Promise<Tenan
       phone: tenant.phone_whatsapp || undefined,
     }
 
-    tenantClubInfoCache.set(targetId, {
+    tenantClubInfoCache.set(effectiveTenantId, {
       data: result,
       expiresAt: Date.now() + 60000,
     })
@@ -2873,6 +2887,9 @@ export async function getClubAnalytics(tenantId: string | null | undefined): Pro
   try {
     const effectiveTenantId = await resolveEffectiveTenantId(tenantId)
     if (!effectiveTenantId) return defaultEmpty
+
+    const auth = await assertTenantMember(effectiveTenantId)
+    if (!auth.authorized) return defaultEmpty
 
     const cached = analyticsCache.get(effectiveTenantId)
     if (cached && cached.expiresAt > Date.now()) {

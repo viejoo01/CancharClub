@@ -262,7 +262,7 @@ export default function WhatsAppBotPage() {
             <div className="flex items-center gap-2.5">
               <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
               <span className="font-bold text-amber-300">
-                Modo Simulado activo: ¿Cómo enviar mensajes automáticos 24/7 sin abrir WhatsApp Web?
+                Modo Manual (wa.me) activo — Conectá Meta Cloud API para envíos automáticos 24/7
               </span>
             </div>
             {showSimulatedGuide ? (

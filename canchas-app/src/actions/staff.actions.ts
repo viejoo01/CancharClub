@@ -22,7 +22,7 @@ export interface StaffMember {
 
 const staffCache = new Map<string, { data: StaffMember[]; expiresAt: number }>()
 
-export async function invalidateStaffCache(tenantId?: string | null) {
+async function invalidateStaffCache(tenantId?: string | null) {
   if (tenantId) staffCache.delete(tenantId)
   else staffCache.clear()
 }
@@ -40,14 +40,14 @@ export async function getClubStaff(
       return { success: true, staff: [] }
     }
 
-    const cached = staffCache.get(tenantId)
-    if (cached && cached.expiresAt > Date.now()) {
-      return { success: true, staff: cached.data }
-    }
-
     const authCheck = await assertTenantMember(tenantId)
     if (!authCheck.authorized) {
       return { success: false, staff: [], error: authCheck.error || 'Acceso no autorizado al equipo de este club' }
+    }
+
+    const cached = staffCache.get(tenantId)
+    if (cached && cached.expiresAt > Date.now()) {
+      return { success: true, staff: cached.data }
     }
 
     const supabase = await createServiceClient()

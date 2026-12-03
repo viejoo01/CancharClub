@@ -15,8 +15,7 @@ import {
   type ReactivationFeeDetails
 } from '@/lib/saas-pricing'
 import {
-  createReactivationPreferenceAction,
-  recordReactivationPaymentAction
+  createReactivationPreferenceAction
 } from '@/actions/saas-billing.actions'
 import { toast } from 'sonner'
 import type { TenantSubscriptionStatus } from '@/types/database'
@@ -38,7 +37,6 @@ export function PausedClubScreen({
   subscriptionStatus,
   baseMonthlyFeeArs = 45000,
   dueDate,
-  onReactivateSuccess,
 }: PausedClubScreenProps) {
   // Cálculo automático real de reactivación y recargo por mora (+3% por día transcurrido)
   const reactivation: ReactivationFeeDetails = calculateReactivationFee(
@@ -47,7 +45,6 @@ export function PausedClubScreen({
   )
 
   const [isProcessingPayment, setIsProcessingPayment] = useState(false)
-  const [paymentSuccess, setPaymentSuccess] = useState(false)
 
   const handlePayReactivation = async () => {
     if (!tenantId) {
@@ -56,33 +53,12 @@ export function PausedClubScreen({
     }
     setIsProcessingPayment(true)
     try {
-      const res = await createReactivationPreferenceAction(tenantId, reactivation.daysOverdue)
-      if (res.success && res.initPoint) {
-        if (res.isSimulated) {
-          toast.info('Simulando acreditacion inmediata de pago...')
-          const payRes = await recordReactivationPaymentAction({
-            tenantId,
-            totalPaid: reactivation.totalAmount,
-            daysOverdue: reactivation.daysOverdue,
-            surchargeAmount: reactivation.surchargeAmount,
-            paymentMethod: 'SIMULADO',
-            notes: `Reactivacion de club pausado (+${reactivation.surchargePercent}% recargo)`
-          })
-          if (payRes.success) {
-            setPaymentSuccess(true)
-            toast.success('!Club reactivado con exito!', {
-              description: 'Se levanto la pausa y se habilitaron todas las funciones.'
-            })
-            setTimeout(() => {
-              if (onReactivateSuccess) onReactivateSuccess()
-            }, 1800)
-          }
-        } else {
-          toast.info('Redirigiendo a Mercado Pago...')
-          window.location.assign(res.initPoint)
-        }
+      const res = await createReactivationPreferenceAction(tenantId)
+      if (res.success && res.initPoint && !res.isSimulated) {
+        toast.info('Redirigiendo a Mercado Pago...')
+        window.location.assign(res.initPoint)
       } else {
-        toast.error(res.error || 'Error al iniciar pago con Mercado Pago')
+        toast.error(res.error || 'La pasarela de Mercado Pago no está disponible en este momento.')
       }
     } catch (err) {
       console.error('Error al procesar reactivacion:', err)
@@ -90,23 +66,6 @@ export function PausedClubScreen({
     } finally {
       setIsProcessingPayment(false)
     }
-  }
-
-  if (paymentSuccess) {
-    return (
-      <div className="max-w-2xl mx-auto my-8 p-8 bg-slate-900 border border-emerald-500/50 rounded-3xl text-center shadow-2xl shadow-emerald-950/40 animate-in zoom-in-95 duration-300">
-        <div className="w-16 h-16 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 mx-auto flex items-center justify-center mb-4">
-          <CheckCircle2 className="w-9 h-9" />
-        </div>
-        <h2 className="text-2xl font-black text-white mb-2 tracking-tight">Pago Acreditado con Exito</h2>
-        <p className="text-sm text-slate-300 mb-6">
-          La suscripcion del club ha sido reactivada. Se han levantado todas las restricciones.
-        </p>
-        <div className="p-3 bg-emerald-950/40 border border-emerald-800/60 rounded-xl text-xs text-emerald-300 font-mono inline-block">
-          Estado restaurado: <strong className="text-white">ACTIVE (Al dia)</strong>
-        </div>
-      </div>
-    )
   }
 
   return (

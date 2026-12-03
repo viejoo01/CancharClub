@@ -20,13 +20,10 @@ export interface IssuedInvoice {
   qrUrl: string
 }
 
-// In-memory fallback si la tabla no existe en Supabase todavía
-let mockInvoices: IssuedInvoice[] = []
-
 const afipConfigCache = new Map<string, { data: AfipConfig; expiresAt: number }>()
 const invoicesCache = new Map<string, { data: IssuedInvoice[]; expiresAt: number }>()
 
-export async function invalidateAfipCache(tenantId?: string | null) {
+async function invalidateAfipCache(tenantId?: string | null) {
   if (tenantId) {
     afipConfigCache.delete(tenantId)
     invoicesCache.delete(tenantId)
@@ -40,14 +37,13 @@ export async function getAfipConfig(tenantId?: string): Promise<AfipConfig> {
   const targetTenantId = await resolveEffectiveTenantId(tenantId)
 
   if (targetTenantId) {
-    const cached = afipConfigCache.get(targetTenantId)
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached.data
-    }
-
     try {
       const auth = await assertTenantMember(targetTenantId)
       if (auth.authorized) {
+        const cached = afipConfigCache.get(targetTenantId)
+        if (cached && cached.expiresAt > Date.now()) {
+          return cached.data
+        }
         const supabase = await createServiceClient()
         const { data } = await supabase
           .from('tenants')
@@ -167,7 +163,10 @@ export async function saveAfipConfig(
 export async function getIssuedInvoices(tenantId?: string): Promise<IssuedInvoice[]> {
   try {
     const effectiveTenantId = await resolveEffectiveTenantId(tenantId)
-    if (!effectiveTenantId) return mockInvoices
+    if (!effectiveTenantId) return []
+
+    const auth = await assertTenantMember(effectiveTenantId)
+    if (!auth.authorized) return []
 
     const cached = invoicesCache.get(effectiveTenantId)
     if (cached && cached.expiresAt > Date.now()) {
@@ -225,15 +224,13 @@ export async function getIssuedInvoices(tenantId?: string): Promise<IssuedInvoic
 
     if (data && data.length > 0) {
       const persisted = data.map(d => d.new_data as IssuedInvoice).filter(Boolean)
-      const merged = [...persisted, ...mockInvoices.filter(m => !persisted.some(p => p.id === m.id))]
-      invoicesCache.set(effectiveTenantId, { data: merged, expiresAt: Date.now() + 60000 })
-      return merged
+      invoicesCache.set(effectiveTenantId, { data: persisted, expiresAt: Date.now() + 60000 })
+      return persisted
     }
 
-    invoicesCache.set(effectiveTenantId, { data: mockInvoices, expiresAt: Date.now() + 60000 })
-    return mockInvoices
+    return []
   } catch {
-    return mockInvoices
+    return []
   }
 }
 
@@ -277,8 +274,6 @@ export async function emitInvoiceAction(params: EmitInvoiceParams): Promise<Emit
         concepto: params.items.map(i => i.description).join(', '),
         qrUrl: result.qrUrl || ''
       }
-
-      mockInvoices = [newInv, ...mockInvoices]
 
       const supabase = await createServiceClient()
 

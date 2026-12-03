@@ -10,11 +10,19 @@ export const siteConfig = {
   tagline: 'Tu predio bajo control',
   description: 'Plataforma de gestión integral y reservas online para complejos deportivos.',
   domain: 'cancharclub.com.ar',
-  url: process.env.NEXT_PUBLIC_APP_URL || 'https://cancharclub.com.ar',
-  ogImage: 'https://cancharclub.com.ar/og-cancharclub.jpg',
+  url: process.env.NEXT_PUBLIC_APP_URL || 'https://www.cancharclub.com.ar',
+  ogImage: 'https://www.cancharclub.com.ar/og-cancharclub.jpg',
   supportEmail: 'soporte@cancharclub.com.ar',
   supportPhone: '+54 9 381 600-1122',
   statementDescriptor: 'CANCHARCLUB',
+
+  legal: {
+    companyName: 'CancharClub',
+    cuit: process.env.NEXT_PUBLIC_COMPANY_CUIT || 'En trámite / Consultar soporte fiscal',
+    jurisdiction: 'San Miguel de Tucumán, República Argentina',
+    dpoEmail: 'soporte@cancharclub.com.ar',
+    defensaConsumidorUrl: 'https://www.argentina.gob.ar/produccion/defensadelconsumidor/formulario',
+  },
 
   // Enlaces de contacto y canales de atención
   links: {

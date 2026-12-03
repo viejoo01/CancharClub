@@ -13,8 +13,9 @@ import { createServiceClient } from '@/lib/supabase/server'
 import { verifyCronRequest } from '@/lib/cron-auth'
 import type { TenantSubscriptionStatus } from '@/types/database'
 import { calculateClubSaaSFee } from '@/lib/saas-pricing'
-import { checkAndReleaseOverdueRecurringSlots } from '@/actions/recurring-slots.actions'
-import { syncPreapprovalAmountIfNeeded, recordAutoDebitAlertInternal, executeTenantAutoDebit } from '@/actions/saas-billing.actions'
+import { checkAndReleaseOverdueRecurringSlotsInternal, rollForwardActiveRecurringSlotsInternal } from '@/lib/recurring-slots.server'
+import { syncPreapprovalAmountIfNeeded, recordAutoDebitAlertInternal, executeTenantAutoDebit } from '@/lib/billing/saas-billing-internal.server'
+import { reportError } from '@/lib/observability/error-reporter'
 import { getArgentinaTodayIso, parseArgentinaDate } from '@/lib/utils'
 
 export const dynamic = 'force-dynamic'
@@ -107,15 +108,14 @@ async function handleDunning(request: NextRequest) {
 
       // A. Auditoría automática diaria de turnos fijos: liberar turnos de abonados impagos tras período de tolerancia
       try {
-        await checkAndReleaseOverdueRecurringSlots(tenant.id, { skipAuth: true })
+        await checkAndReleaseOverdueRecurringSlotsInternal(tenant.id)
       } catch (fixedErr) {
         console.warn(`[SaaS Dunning] Aviso auditoría turnos fijos para ${tenant.id}:`, fixedErr)
       }
 
       // B. Roll-forward automático diario de turnos fijos: pre-generar turnos para asegurar la grilla
       try {
-        const { rollForwardActiveRecurringSlots } = await import('@/actions/recurring-slots.actions')
-        await rollForwardActiveRecurringSlots(tenant.id, { skipAuth: true })
+        await rollForwardActiveRecurringSlotsInternal(tenant.id)
       } catch (rollErr) {
         console.warn(`[SaaS Dunning] Aviso roll-forward turnos fijos para ${tenant.id}:`, rollErr)
       }
@@ -130,7 +130,7 @@ async function handleDunning(request: NextRequest) {
       // Ciclo mensual de cobro a los clubes: 15 días gratis de trial, y desde el día 16 se factura cada 30 días
       // en la misma fecha ancla de cada mes (ej. si el trial termina el 24 de octubre, se factura los 24 de cada mes)
       if (now >= trialEnd) {
-        const anchorDay = trialEnd.getDate()
+        const anchorDay = Number(getArgentinaTodayIso(trialEnd).split('-')[2])
         const lastDayOfCurrentMonth = new Date(currentYear, currentMonth, 0).getDate()
         const effectiveAnchorDay = Math.min(anchorDay, lastDayOfCurrentMonth)
         const isAnchorDateReached = currentDay >= effectiveAnchorDay
@@ -302,7 +302,10 @@ async function handleDunning(request: NextRequest) {
       } else {
         const dueMs = parseArgentinaDate(cleanDueDate).getTime()
         const todayMs = parseArgentinaDate(todayIso).getTime()
-        daysOverdue = Math.max(1, Math.round((todayMs - dueMs) / (1000 * 60 * 60 * 24)))
+        const rawDays = Number.isFinite(dueMs) && Number.isFinite(todayMs)
+          ? Math.round((todayMs - dueMs) / (1000 * 60 * 60 * 24))
+          : 0
+        daysOverdue = Number.isFinite(rawDays) ? Math.max(1, rawDays) : 0
 
         if (daysOverdue >= 15) {
           targetStatus = 'LOCKED'
@@ -400,7 +403,7 @@ async function handleDunning(request: NextRequest) {
       timestamp: now.toISOString(),
     })
   } catch (err: unknown) {
-    console.error('[SaaS Dunning] Excepción no controlada en cron:', err)
+    await reportError(err, { area: 'cron.saas_dunning' })
     return NextResponse.json(
       { error: 'Error interno en cron dunning', detail: err instanceof Error ? err.message : String(err) },
       { status: 500 }

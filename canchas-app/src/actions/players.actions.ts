@@ -56,7 +56,7 @@ const playersReputationCache = new Map<string, {
   expiresAt: number
 }>()
 
-export async function invalidatePlayersCache(tenantId?: string | null) {
+async function invalidatePlayersCache(tenantId?: string | null) {
   if (tenantId) playersReputationCache.delete(tenantId)
   else playersReputationCache.clear()
 }
@@ -78,6 +78,16 @@ export async function getPlayersReputation(
       }
     }
 
+    const authCheck = await assertTenantMember(tenantId)
+    if (!authCheck.authorized) {
+      return {
+        success: false,
+        players: [],
+        stats: { totalPlayers: 0, exemplaryCount: 0, highRiskCount: 0, avgAttendanceRate: 0, totalRevenueTracked: 0 },
+        error: authCheck.error || 'No autorizado',
+      }
+    }
+
     const cached = playersReputationCache.get(tenantId)
     if (cached && cached.expiresAt > Date.now()) {
       let filtered = cached.allPlayers
@@ -91,16 +101,6 @@ export async function getPlayersReputation(
         success: true,
         players: filtered,
         stats: cached.stats,
-      }
-    }
-
-    const authCheck = await assertTenantMember(tenantId)
-    if (!authCheck.authorized) {
-      return {
-        success: false,
-        players: [],
-        stats: { totalPlayers: 0, exemplaryCount: 0, highRiskCount: 0, avgAttendanceRate: 0, totalRevenueTracked: 0 },
-        error: authCheck.error || 'No autorizado',
       }
     }
 

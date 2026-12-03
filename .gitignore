@@ -19,6 +19,7 @@ canchas-app/.env*
 
 # Temporary and local data
 backups/
+capturas-demo/e2e/
 .temp/
 *.temp/
 supabase/.temp/

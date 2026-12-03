@@ -7,24 +7,12 @@
 import { createServiceClient } from '@/lib/supabase/server'
 import { resolveEffectiveTenantId, assertTenantMember } from '@/lib/auth-security'
 import { cleanNoteForDisplay, isAbonoBooking, getArgentinaTodayIso } from '@/lib/utils'
+import {
+  getCachedDailyCashReport,
+  setCachedDailyCashReport,
+  invalidateDailyCashReportCache,
+} from '@/lib/cache/server-caches.server'
 import { revalidatePath } from 'next/cache'
-
-// ─── Memoria Caché de Servidor para Caja Diaria (0ms TTFB) ───────────────────
-const dailyCashReportCache = new Map<string, { report: DailyCashReport; expiresAt: number }>()
-
-export async function invalidateDailyCashReportCache(tenantId?: string | null, date?: string | null) {
-  if (tenantId && date) {
-    dailyCashReportCache.delete(`${tenantId}_${date}`)
-  } else if (tenantId) {
-    for (const key of dailyCashReportCache.keys()) {
-      if (key.startsWith(`${tenantId}_`)) {
-        dailyCashReportCache.delete(key)
-      }
-    }
-  } else {
-    dailyCashReportCache.clear()
-  }
-}
 
 // ─── Tipos ───────────────────────────────────────────────────────────────────
 
@@ -105,21 +93,21 @@ export async function getDailyCashReport(
   tenantId: string,
   date: string // 'YYYY-MM-DD'
 ): Promise<DailyCashReport> {
-  const effectiveTenantId = (await resolveEffectiveTenantId(tenantId)) || tenantId
+  const effectiveTenantId = await resolveEffectiveTenantId(tenantId)
   if (!effectiveTenantId) {
     return { date, totalGeneral: 0, totalCash: 0, totalTransfer: 0, totalMP: 0, totalOther: 0, totalDeposits: 0, entries: [] }
-  }
-
-  // Caché ultra-rápido en servidor (0ms de latencia en consultas repetidas)
-  const cacheKey = `${effectiveTenantId}_${date}`
-  const cached = dailyCashReportCache.get(cacheKey)
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.report
   }
 
   const authCheck = await assertTenantMember(effectiveTenantId)
   if (!authCheck.authorized) {
     return { date, totalGeneral: 0, totalCash: 0, totalTransfer: 0, totalMP: 0, totalOther: 0, totalDeposits: 0, entries: [] }
+  }
+
+  // Caché ultra-rápido en servidor (0ms de latencia en consultas repetidas)
+  const cacheKey = `${effectiveTenantId}_${date}`
+  const cached = getCachedDailyCashReport<DailyCashReport>(cacheKey)
+  if (cached) {
+    return cached
   }
 
   const supabase = await createServiceClient()
@@ -579,7 +567,7 @@ export async function getDailyCashReport(
   // Persistir en memoria de servidor (25 segs si es hoy, 5 minutos si es fecha pasada)
   const todayIso = getArgentinaTodayIso()
   const ttlMs = date === todayIso ? 25000 : 300000
-  dailyCashReportCache.set(cacheKey, { report, expiresAt: Date.now() + ttlMs })
+  setCachedDailyCashReport(cacheKey, report, ttlMs)
 
   return report
 }
@@ -639,7 +627,7 @@ export async function saveBlindAuditAction(
       return { success: false, error: 'Fecha requerida para el arqueo ciego' }
     }
 
-    const effectiveTenantId = (await resolveEffectiveTenantId(explicitTenantId)) || explicitTenantId
+    const effectiveTenantId = await resolveEffectiveTenantId(explicitTenantId)
     if (!effectiveTenantId) {
       return { success: false, error: 'Sesión no válida o club no identificado' }
     }
@@ -650,7 +638,7 @@ export async function saveBlindAuditAction(
     }
 
     // Invalidar caché previo para asegurar cálculo fresco
-    await invalidateDailyCashReportCache(effectiveTenantId, payload.date)
+    invalidateDailyCashReportCache(effectiveTenantId, payload.date)
 
     // 1. Invocar internamente getDailyCashReport en el backend de forma fidedigna e inmutable
     const report = await getDailyCashReport(effectiveTenantId, payload.date)
@@ -754,14 +742,6 @@ const SLOTS_MAP: {
 // Cache en memoria en servidor para reporte de ocupación semanal (60s)
 const occupancyReportCache = new Map<string, { data: OccupancyReportData; expiresAt: number }>()
 
-export async function invalidateOccupancyReportCache(tenantId?: string | null) {
-  if (tenantId) {
-    occupancyReportCache.delete(tenantId)
-  } else {
-    occupancyReportCache.clear()
-  }
-}
-
 /**
  * Genera el reporte de ocupación semanal con datos 100% reales en huso horario de Argentina.
  */
@@ -779,8 +759,13 @@ export async function getOccupancyReport(tenantId: string): Promise<OccupancyRep
   }
 
   try {
-    const effectiveTenantId = (await resolveEffectiveTenantId(tenantId)) || tenantId
+    const effectiveTenantId = await resolveEffectiveTenantId(tenantId)
     if (!effectiveTenantId) {
+      return emptyReport
+    }
+
+    const authCheck = await assertTenantMember(effectiveTenantId)
+    if (!authCheck.authorized) {
       return emptyReport
     }
 
@@ -788,11 +773,6 @@ export async function getOccupancyReport(tenantId: string): Promise<OccupancyRep
     const cached = occupancyReportCache.get(effectiveTenantId)
     if (cached && cached.expiresAt > Date.now()) {
       return cached.data
-    }
-
-    const authCheck = await assertTenantMember(effectiveTenantId)
-    if (!authCheck.authorized) {
-      return emptyReport
     }
 
     const supabase = await createServiceClient()

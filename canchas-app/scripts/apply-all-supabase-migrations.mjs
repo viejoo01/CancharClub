@@ -6,19 +6,23 @@
 import fs from 'fs';
 import path from 'path';
 
-const PROJECT_REF = 'nmihhlzbpjonmjsmmred';
 const envPath = path.resolve('.env.local');
-const env = fs.readFileSync(envPath, 'utf8');
+const env = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
 
 function getEnv(key) {
-  const m = env.match(new RegExp(`${key}=(.*)`));
+  if (process.env[key]) return process.env[key].trim();
+  const m = env.match(new RegExp(`^${key}=(.*)`, 'm'));
   return m ? m[1].trim().replace(/^['"]|['"]$/g, '') : '';
 }
 
+const supabaseUrl = getEnv('NEXT_PUBLIC_SUPABASE_URL');
+const refMatch = supabaseUrl.match(/https:\/\/([a-z0-9-]+)\.supabase\.co/i);
+const PROJECT_REF = refMatch ? refMatch[1] : 'nmihhlzbpjonmjsmmred';
 const token = getEnv('SUPABASE_ACCESS_TOKEN');
 
 if (!token) {
   console.error('ERROR: No se encontró SUPABASE_ACCESS_TOKEN en .env.local');
+  console.error('Podés aplicar manualmente el SQL consolidado en: docs/SUPABASE_PENDING_SQL_20261202.sql');
   process.exit(1);
 }
 
@@ -63,7 +67,15 @@ async function main() {
   `;
   const initRes = await executeQuery(initSchemaSql);
   if (!initRes.ok) {
-    console.error('Error al inicializar schema_migrations:', initRes.raw);
+    if (initRes.status === 401 || String(initRes.raw).includes('Invalid access token')) {
+      console.error('❌ SUPABASE_ACCESS_TOKEN rechazado por Supabase Management API (HTTP 401 Invalid access token).');
+      console.error('Para ejecutar las migraciones pendientes tenés 2 opciones:');
+      console.error('  1) Generá un nuevo Personal Access Token en https://supabase.com/dashboard/account/tokens,');
+      console.error('     actualizá SUPABASE_ACCESS_TOKEN en .env.local y corré: npm run db:migrate');
+      console.error('  2) Copiá y ejecutá el archivo docs/SUPABASE_PENDING_SQL_20261202.sql en Supabase Dashboard → SQL Editor.');
+    } else {
+      console.error('Error al inicializar schema_migrations:', initRes.raw);
+    }
     process.exit(1);
   }
   console.log('   ✓ Tabla supabase_migrations.schema_migrations lista.\n');

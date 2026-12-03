@@ -245,6 +245,10 @@ export const resolveEffectiveTenantId = cache(async function resolveEffectiveTen
   }
 
   // Dueño o encargado de un club: Su club es EXCLUSIVAMENTE el que tiene asignado en su perfil
+  if (!['TENANT_ADMIN', 'TENANT_STAFF'].includes(profile.role)) {
+    return null
+  }
+
   if (profile.tenantId) {
     if (explicitTenantId && explicitTenantId.trim() && explicitTenantId.trim() !== profile.tenantId) {
       // Intento de acceder al ID de otro club: DENEGADO POR SEGURIDAD
@@ -289,6 +293,10 @@ export const assertTenantAdmin = cache(async function assertTenantAdmin(targetTe
     return { authorized: false, error: 'Requiere permisos de Dueño del Club (TENANT_ADMIN).' }
   }
 
+  if (!profile.tenantId) {
+    return { authorized: false, error: 'Tu usuario no tiene un club asignado.' }
+  }
+
   // Si se especificó un tenant objetivo, verificar que el usuario PERTENEZCA a ese tenant
   if (targetTenantId && profile.tenantId !== targetTenantId) {
     return { authorized: false, error: 'Acceso denegado: no tenés permisos sobre este club.' }
@@ -313,6 +321,10 @@ export const assertTenantMember = cache(async function assertTenantMember(target
 
   if (!['TENANT_ADMIN', 'TENANT_STAFF'].includes(profile.role)) {
     return { authorized: false, error: 'Sin permisos de operador de club.' }
+  }
+
+  if (!profile.tenantId) {
+    return { authorized: false, error: 'Tu usuario no tiene un club asignado.' }
   }
 
   // Verificar que el usuario PERTENEZCA al tenant objetivo (anti-IDOR)

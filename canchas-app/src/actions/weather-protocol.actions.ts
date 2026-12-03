@@ -21,7 +21,7 @@ import {
 import { getClubSchedule } from './club.actions'
 import { getVenueBookings, addVenueBooking, cancelVenueBooking } from '@/config/venues-data'
 import type { CustomerCredit } from '@/types/database'
-import { recordClubNotification } from './notifications.actions'
+import { recordClubNotification } from '@/lib/notifications/club-notifications.server'
 import { forceReleaseBookingLock, buildLockKey } from '@/lib/redis'
 import { resolveOfficialSlotPrice } from '@/lib/booking-pricing.server'
 
@@ -515,11 +515,25 @@ export async function confirmRainReschedule(params: {
     const effectiveTenantId = (await resolveEffectiveTenantId(params.tenantId)) || params.tenantId
     const supabase = await createServiceClient()
 
+    if (params.originalBookingId) {
+      const { data: origBooking } = await supabase
+        .from('bookings')
+        .select('id')
+        .eq('id', params.originalBookingId)
+        .eq('tenant_id', effectiveTenantId)
+        .maybeSingle()
+
+      if (!origBooking) {
+        return { success: false, error: 'La reserva original no pertenece a este club o no existe.' }
+      }
+    }
+
     // 1. Obtener detalles de la cancha de destino
     const { data: court, error: courtErr } = await supabase
       .from('courts')
       .select('id, name, sport')
       .eq('id', params.newCourtId)
+      .eq('tenant_id', effectiveTenantId)
       .single()
 
     if (courtErr || !court) {
@@ -600,6 +614,7 @@ export async function confirmRainReschedule(params: {
           status: 'USED',
           used_at: new Date().toISOString(),
         })
+        .eq('tenant_id', effectiveTenantId)
         .eq('source_booking_id', params.originalBookingId)
         .eq('status', 'AVAILABLE')
     }

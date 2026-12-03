@@ -4,7 +4,7 @@ import { createServiceClient } from '@/lib/supabase/server'
 export const revalidate = 3600 // Revalidar cada 1 hora en producción
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
-  const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://cancharclub.com.ar'
+  const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://www.cancharclub.com.ar'
 
   // 1. Rutas estáticas de alta prioridad
   const staticRoutes: MetadataRoute.Sitemap = [
@@ -27,14 +27,26 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
       priority: 0.8,
     },
     {
-      url: `${baseUrl}/mis-reservas`,
+      url: `${baseUrl}/terminos`,
       lastModified: new Date(),
-      changeFrequency: 'weekly',
-      priority: 0.5,
+      changeFrequency: 'monthly',
+      priority: 0.4,
+    },
+    {
+      url: `${baseUrl}/privacidad`,
+      lastModified: new Date(),
+      changeFrequency: 'monthly',
+      priority: 0.4,
+    },
+    {
+      url: `${baseUrl}/arrepentimiento`,
+      lastModified: new Date(),
+      changeFrequency: 'monthly',
+      priority: 0.4,
     },
   ]
 
-  // 2. Rutas dinámicas de clubes activos y torneos en Supabase
+  // 2. Rutas dinámicas de clubes activos y torneos abiertos/en curso en Supabase
   try {
     const supabase = await createServiceClient()
 
@@ -48,7 +60,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
       supabase
         .from('tournaments')
         .select('id, created_at, status')
-        .in('status', ['DRAFT', 'PUBLISHED', 'IN_PROGRESS'])
+        .in('status', ['REGISTRATION', 'PUBLISHED', 'IN_PROGRESS'])
         .order('created_at', { ascending: false })
         .limit(100),
     ])

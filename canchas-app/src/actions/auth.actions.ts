@@ -9,6 +9,7 @@ import { type SaaSPlanId, getPlanByCourtsCount } from '@/config/saas-plans'
 import { formatClubEmail } from '@/lib/utils'
 import { sendSuperadminAlert } from '@/lib/superadmin-notifications'
 import { validatePasswordStrength, clearUserProfileServerCache } from '@/lib/auth-security'
+import { checkAuthRateLimit, getClientIpFromHeaders } from '@/lib/rate-limiter'
 
 const STALE_AUTH_COOKIES = [
   'sa_session',
@@ -88,6 +89,12 @@ export async function loginWithEmail(formData: FormData) {
   }
 
   const cleanEmail = rawEmail.toLowerCase()
+  const clientIp = await getClientIpFromHeaders()
+  const rateCheck = await checkAuthRateLimit(`${clientIp}:${cleanEmail}`)
+  if (!rateCheck.success) {
+    return { success: false, error: 'Demasiados intentos de inicio de sesión. Esperá un minuto e intentá nuevamente.' }
+  }
+
   let candidateEmails: string[] = []
   if (cleanEmail.includes('@')) {
     if (cleanEmail.endsWith('@club.com')) {
@@ -111,30 +118,10 @@ export async function loginWithEmail(formData: FormData) {
   let authError: AuthError | null = null
 
   for (const candidate of candidateEmails) {
-    let { data, error } = await supabase.auth.signInWithPassword({
+    const { data, error } = await supabase.auth.signInWithPassword({
       email: candidate,
       password,
     })
-
-    // Si hay error en el inicio de sesión por email no confirmado, confirmar y reintentar autenticación
-    if (error && (error.message?.toLowerCase().includes('email not confirmed') || error.message?.toLowerCase().includes('not confirmed') || error.message?.toLowerCase().includes('confirm_email'))) {
-      try {
-        const serviceClient = await createServiceClient()
-        const { data: usersData } = await serviceClient.auth.admin.listUsers({ page: 1, perPage: 1000 })
-        const existingUser = usersData?.users?.find(u => u.email?.toLowerCase() === candidate)
-
-        if (existingUser && !existingUser.email_confirmed_at) {
-          await serviceClient.auth.admin.updateUserById(existingUser.id, { email_confirm: true })
-          const retry = await supabase.auth.signInWithPassword({ email: candidate, password })
-          if (retry.data?.user) {
-            data = retry.data
-            error = null
-          }
-        }
-      } catch (adminErr) {
-        console.error('Error auto-confirming credentials:', adminErr)
-      }
-    }
 
     if (!error && data?.user) {
       authData = data
@@ -385,11 +372,6 @@ export async function registerClub(formData: FormData) {
     user_metadata: {
       full_name: clubName,
       phone: phone || undefined,
-      assigned_password: password,
-      initial_password: password,
-    },
-    app_metadata: {
-      assigned_password: password,
     },
   })
 
@@ -397,48 +379,15 @@ export async function registerClub(formData: FormData) {
     userId = userData.user.id
     isNewlyCreatedUser = true
   } else if (userError) {
-    // Si el usuario ya existe en Auth, verificar si ya pertenece a un club activo
     const isAlreadyExists =
       userError.message?.toLowerCase().includes('already') ||
       userError.message?.toLowerCase().includes('exists') ||
       userError.status === 422
 
     if (isAlreadyExists) {
-      // Buscar perfil existente
-      const { data: profile } = await serviceClient
-        .from('profiles')
-        .select('id, tenant_id')
-        .ilike('email', email)
-        .maybeSingle()
-
-      if (profile?.tenant_id) {
-        return {
-          success: false,
-          error: `El correo "${email}" ya se encuentra registrado por otro club. Por favor elegí otro nombre.`,
-        }
-      }
-
-      if (profile?.id) {
-        const existingId = profile.id
-        userId = existingId
-        await serviceClient.auth.admin.updateUserById(existingId, {
-          password,
-          email_confirm: true,
-          user_metadata: {
-            full_name: clubName,
-            phone: phone || undefined,
-            assigned_password: password,
-            initial_password: password,
-          },
-          app_metadata: {
-            assigned_password: password,
-          },
-        })
-      } else {
-        return {
-          success: false,
-          error: `El correo "${email}" ya se encuentra registrado en el sistema de autenticación.`,
-        }
+      return {
+        success: false,
+        error: 'El correo ya se encuentra registrado en el sistema. Iniciá sesión o recuperá tu contraseña.',
       }
     } else {
       return { success: false, error: userError.message }
@@ -728,10 +677,15 @@ export async function logout() {
  * Permite al usuario actual autenticado (dueño o encargado) cambiar su propia contraseña.
  */
 export async function changeOwnPassword(payload: {
-  currentPassword?: string
+  currentPassword: string
   newPassword: string
 }): Promise<{ success: boolean; error?: string }> {
   try {
+    const cleanCurrentPassword = payload.currentPassword?.trim()
+    if (!cleanCurrentPassword) {
+      return { success: false, error: 'Debés ingresar tu contraseña actual para realizar el cambio.' }
+    }
+
     const cleanNewPassword = payload.newPassword?.trim()
     const pwdCheck = validatePasswordStrength(cleanNewPassword)
     if (!pwdCheck.valid) {
@@ -747,33 +701,29 @@ export async function changeOwnPassword(payload: {
 
     // Si no hay usuario en sesión Supabase, rechazar la operación.
     // No se permite cambiar contraseña sin sesión activa verificada.
-    if (!targetUserId) {
+    if (!targetUserId || !userEmail) {
       return { success: false, error: 'No se encontró una sesión activa de usuario. Por favor volvé a ingresar.' }
     }
 
-    // Si se especificó contraseña actual y tenemos email, validar que sea correcta
-    if (payload.currentPassword?.trim() && userEmail) {
-      const { error: signInErr } = await supabase.auth.signInWithPassword({
-        email: userEmail,
-        password: payload.currentPassword.trim(),
-      })
-      if (signInErr) {
-        return { success: false, error: 'La contraseña actual ingresada es incorrecta.' }
-      }
+    // Validar obligatoriamente que la contraseña actual sea correcta
+    const { error: signInErr } = await supabase.auth.signInWithPassword({
+      email: userEmail,
+      password: cleanCurrentPassword,
+    })
+    if (signInErr) {
+      return { success: false, error: 'La contraseña actual ingresada es incorrecta.' }
     }
 
-    // Actualizar la contraseña con serviceClient (evita restricciones de sesión)
+    // Actualizar la contraseña con serviceClient y limpiar claves heredadas de metadata
     const serviceClient = await createServiceClient()
     const { data: userData } = await serviceClient.auth.admin.getUserById(targetUserId)
-    const cleanMeta = {
-      ...(userData?.user?.user_metadata || {}),
-      assigned_password: cleanNewPassword,
-      initial_password: userData?.user?.user_metadata?.initial_password || cleanNewPassword,
-    }
-    const cleanAppMeta = {
-      ...(userData?.user?.app_metadata || {}),
-      assigned_password: cleanNewPassword,
-    }
+    const cleanMeta: Record<string, unknown> = { ...(userData?.user?.user_metadata || {}) }
+    delete cleanMeta.assigned_password
+    delete cleanMeta.initial_password
+
+    const cleanAppMeta: Record<string, unknown> = { ...(userData?.user?.app_metadata || {}) }
+    delete cleanAppMeta.assigned_password
+    delete cleanAppMeta.initial_password
 
     const { error: updateErr } = await serviceClient.auth.admin.updateUserById(targetUserId, {
       password: cleanNewPassword,
@@ -834,6 +784,95 @@ export async function getCurrentUserContextAction(): Promise<{
     }
   } catch {
     return { userId: null, tenantId: null, role: null, isAuthenticated: false }
+  }
+}
+
+/**
+ * Envía correo de recuperación de contraseña con límite de tasa y sin filtración de existencia de cuenta.
+ */
+export async function requestPasswordResetAction(
+  email: string
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const clientIp = await getClientIpFromHeaders()
+    const rateLimit = await checkAuthRateLimit(`pwd-reset:${clientIp}`)
+    if (!rateLimit.success) {
+      return {
+        success: false,
+        error: 'Demasiados intentos en poco tiempo. Esperá unos minutos e intentá nuevamente.',
+      }
+    }
+
+    const cleanEmail = (email || '').trim().toLowerCase()
+    if (!/^\S+@\S+\.\S+$/.test(cleanEmail)) {
+      return { success: false, error: 'Ingresá un correo electrónico válido.' }
+    }
+
+    const siteUrl = (process.env.NEXT_PUBLIC_APP_URL || 'https://www.cancharclub.com.ar').replace(/\/$/, '')
+    const supabase = await createClient()
+    const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+      redirectTo: `${siteUrl}/auth/callback?next=/auth/reset-password`,
+    })
+
+    if (error) {
+      console.warn('[requestPasswordResetAction] Supabase notice:', error.message)
+    }
+
+    return { success: true }
+  } catch (err) {
+    console.error('[requestPasswordResetAction] Exception:', err)
+    return { success: false, error: 'No pudimos procesar la solicitud en este momento.' }
+  }
+}
+
+/**
+ * Completa el restablecimiento de contraseña usando la sesión activa de recuperación.
+ */
+export async function completePasswordResetAction(
+  newPassword: string
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const cleanPassword = (newPassword || '').trim()
+    const pwdCheck = validatePasswordStrength(cleanPassword)
+    if (!pwdCheck.valid) {
+      return { success: false, error: pwdCheck.error }
+    }
+
+    const supabase = await createClient()
+    const { data: { user } } = await supabase.auth.getUser()
+    if (!user) {
+      return {
+        success: false,
+        error: 'El enlace de recuperación venció o no es válido. Solicitá uno nuevo.',
+      }
+    }
+
+    const { error } = await supabase.auth.updateUser({ password: cleanPassword })
+    if (error) {
+      return { success: false, error: error.message }
+    }
+
+    try {
+      const serviceClient = await createServiceClient()
+      const { data: userData } = await serviceClient.auth.admin.getUserById(user.id)
+      const cleanMeta: Record<string, unknown> = { ...(userData?.user?.user_metadata || {}) }
+      delete cleanMeta.assigned_password
+      delete cleanMeta.initial_password
+
+      const cleanAppMeta: Record<string, unknown> = { ...(userData?.user?.app_metadata || {}) }
+      delete cleanAppMeta.assigned_password
+      delete cleanAppMeta.initial_password
+
+      await serviceClient.auth.admin.updateUserById(user.id, {
+        user_metadata: cleanMeta,
+        app_metadata: cleanAppMeta,
+      })
+    } catch {}
+
+    return { success: true }
+  } catch (err) {
+    console.error('[completePasswordResetAction] Exception:', err)
+    return { success: false, error: 'Error inesperado al restablecer la contraseña.' }
   }
 }
 

@@ -8,8 +8,7 @@ import type { TenantSubscriptionStatus } from '@/types/database'
 import { type SaaSPlanId, getPlanByCourtsCount } from '@/config/saas-plans'
 import { calculateClubSaaSFee, calculateDaysUntilDueDate } from '@/lib/saas-pricing'
 import { verifySuperadminSessionToken } from '@/lib/auth-security'
-import { executeTenantAutoDebit, ensureTenantCurrentInvoiceAndAutoDebit } from '@/actions/saas-billing.actions'
-import { getArgentinaTodayIso } from '@/lib/utils'
+import { executeTenantAutoDebit, ensureTenantCurrentInvoiceAndAutoDebit } from '@/lib/billing/saas-billing-internal.server'
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
@@ -231,9 +230,11 @@ export default async function DashboardLayout({
   let unpaidInvoiceId: string | null = null
   let unpaidInvoiceAmount: number | null = null
 
+  const isDevEnv = process.env.NODE_ENV !== 'production'
+
   if (isSuperadmin) {
     userRole = 'SUPERADMIN'
-    userName = cookieStore.get('demo_user_name')?.value || 'Superadmin Plataforma'
+    userName = (isDevEnv ? cookieStore.get('demo_user_name')?.value : undefined) || 'Superadmin Plataforma'
     const requestedTenantId = cookieStore.get('canchar_tenant_id')?.value || cookieStore.get('demo_tenant_id')?.value
     const saCacheKey = requestedTenantId ? `sa_${requestedTenantId}` : 'sa_default'
     const snap = getCachedTenantLayout(saCacheKey)
@@ -382,13 +383,18 @@ export default async function DashboardLayout({
         unpaidInvoiceAmount,
       })
     }
-    const simulatedPlan = cookieStore.get('demo_plan_id')?.value as SaaSPlanId | undefined
-    if (simulatedPlan && ['CHICO_1', 'MEDIANO_2', 'CONSOLIDADO_3_4', 'GRANDE_5_PLUS'].includes(simulatedPlan)) {
-      planId = getHigherPlan(planId, simulatedPlan)
+    if (isDevEnv) {
+      const simulatedPlan = cookieStore.get('demo_plan_id')?.value as SaaSPlanId | undefined
+      if (simulatedPlan && ['CHICO_1', 'MEDIANO_2', 'CONSOLIDADO_3_4', 'GRANDE_5_PLUS'].includes(simulatedPlan)) {
+        planId = getHigherPlan(planId, simulatedPlan)
+      }
     }
   } else if (user) {
     const snap = cachedUserSnap || getCachedTenantLayout(user.id)
     if (snap) {
+      if (snap.userRole === 'CUSTOMER') {
+        redirect('/mis-reservas')
+      }
       userRole = snap.userRole
       userName = snap.userName
       tenantId = snap.tenantId
@@ -421,6 +427,10 @@ export default async function DashboardLayout({
         console.warn('[SEGURIDAD] Acceso sin club: ' + user.email)
         await supabase.auth.signOut()
         redirect('/auth/login?error=no_club_assigned')
+      }
+
+      if (profile.role === 'CUSTOMER') {
+        redirect('/mis-reservas')
       }
 
       userRole = profile.role || 'TENANT_ADMIN'
@@ -516,7 +526,7 @@ export default async function DashboardLayout({
       if (subData?.payment_notes && (subData.payment_notes.includes('Tarjeta') || subData.payment_notes.includes('card'))) {
         hasCard = true
       }
-      if (!hasCard) {
+      if (!hasCard && isDevEnv) {
         const cookieHas = cookieStore.get('demo_has_card')?.value === 'true'
         const cookieLast4 = cookieStore.get('demo_card_last4')?.value
         if (cookieHas && cookieLast4) hasCard = true
@@ -566,7 +576,7 @@ export default async function DashboardLayout({
     planId = getPlanByCourtsCount(initialCourtsCount || 2).id
   }
 
-  const cookieTrialForfeited = cookieStore.get('demo_trial_forfeited')?.value === 'true'
+  const cookieTrialForfeited = isDevEnv && cookieStore.get('demo_trial_forfeited')?.value === 'true'
   if (cookieTrialForfeited) {
     trialForfeited = true
   }
@@ -574,7 +584,7 @@ export default async function DashboardLayout({
   if (trialForfeited) {
     trialEndsAt = new Date('2000-01-01T00:00:00.000Z').toISOString()
   } else {
-    const cookieTrialEndsAt = cookieStore.get('demo_trial_ends_at')?.value
+    const cookieTrialEndsAt = isDevEnv ? cookieStore.get('demo_trial_ends_at')?.value : undefined
     if (!trialEndsAt && cookieTrialEndsAt) {
       trialEndsAt = cookieTrialEndsAt
     } else if (!trialEndsAt && tenantCreatedAt) {

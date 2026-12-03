@@ -1,8 +1,14 @@
 // migrate-canchar.mjs — Ejecuta todas las migraciones necesarias para CancharClub
 // Uso: node migrate-canchar.mjs (desde la raíz del proyecto)
 
-const PROJECT_REF = 'nmihhlzbpjonmjsmmred'
-const SERVICE_ROLE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5taWhobHpicGpvbm1qc21tcmVkIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc4OTA1NTgxNiwiZXhwIjoyMTA0NjMxODE2fQ.jxxHGbQU0_e7oEr8agjb3uzW8MHhyVd5kac8ctVsHCA'
+const PROJECT_REF = process.env.SUPABASE_PROJECT_REF
+const SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY
+
+if (!PROJECT_REF || !SERVICE_ROLE_KEY) {
+  console.error('ERROR: Faltan SUPABASE_PROJECT_REF o SUPABASE_SERVICE_ROLE_KEY en el entorno.')
+  process.exit(1)
+}
+
 const MGMT_URL = `https://api.supabase.com/v1/projects/${PROJECT_REF}/database/query`
 
 // Todas las migraciones necesarias para Sprint 1

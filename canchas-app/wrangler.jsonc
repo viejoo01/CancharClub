@@ -35,8 +35,9 @@
     "NEXT_PUBLIC_APP_URL": "https://www.cancharclub.com.ar",
     "NEXT_PUBLIC_APP_NAME": "CancharClub",
     "NEXT_PUBLIC_WHATSAPP_DEFAULT": "+543816839320",
-    "BOOKING_LOCK_TTL_SECONDS": "420",
-    "SUPERADMIN_USER_ID": "4c99cd23-4c21-435c-ac2c-bb42b6f9421f",
-    "SUPERADMIN_USERNAME": "EliteColonial"
+    "BOOKING_LOCK_TTL_SECONDS": "420"
+    // Provisionar SUPERADMIN_USER_ID y SUPERADMIN_USERNAME como secrets cifrados:
+    // wrangler secret put SUPERADMIN_USER_ID
+    // wrangler secret put SUPERADMIN_USERNAME
   }
 }

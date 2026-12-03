@@ -13,7 +13,9 @@ import { siteConfig } from '@/config/site'
 import { checkCheckoutRateLimit, getClientIp } from '@/lib/rate-limiter'
 import { sanitizeText } from '@/lib/sanitize'
 import { assertTenantAdmin } from '@/lib/auth-security'
-import { getTenantDunningDetails } from '@/actions/saas-billing.actions'
+import { getTenantDunningDetailsInternal } from '@/lib/billing/saas-billing-internal.server'
+import { getOrRefreshTenantMpToken } from '@/lib/mercadopago/oauth.server'
+import { decryptSecretToken } from '@/lib/crypto/token-cipher.server'
 
 // Schema de validación para Checkout API
 const checkoutSchema = z.discriminatedUnion('type', [
@@ -87,21 +89,30 @@ export async function POST(req: NextRequest) {
       }
 
       // 2. BLINDAJE FINANCIERO: Calcular el importe real adeudado en la base de datos (NUNCA confiar en payload.amount del cliente)
-      const dunning = await getTenantDunningDetails(payload.tenant_id)
+      const dunning = await getTenantDunningDetailsInternal(payload.tenant_id)
       const officialAmount = dunning.reactivation?.totalAmount || 
                              (dunning.invoice ? Number(dunning.invoice.amount) : dunning.pricing.monthlyFeeArs)
       const rawEnforced = officialAmount > 0 ? officialAmount : payload.amount
       const enforcedAmount = Math.max(15, rawEnforced > 0 ? rawEnforced : Math.round(dunning.pricing.multiplier * 30000) || 30000)
 
-      const platformToken = process.env.MP_ACCESS_TOKEN
+      const platformToken = process.env.MP_SUPERADMIN_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN
       const clubName = payload.club_name || dunning.tenantName || 'Club Deportivo'
       const itemTitle = `Abono Mensual CancharClub - ${clubName}`
       const invoiceId = payload.invoice_id || dunning.invoice?.id || `inv_${Date.now()}`
       // Formato estricto para el webhook de billing: `saas_tenant_${tenantId}_inv_${invoiceId}_${timestamp}`
       const externalRef = `saas_tenant_${payload.tenant_id}_inv_${invoiceId}_${Date.now()}`
 
-      // Si no hay token de MP configurado, retornar modo simulación seguro
-      if (!platformToken || platformToken.includes('MOCK') || platformToken.length < 10) {
+      // Fail-closed en producción si falta el token de plataforma
+      if (!platformToken || platformToken.includes('MOCK') || platformToken.startsWith('TEST-0000000000000000') || platformToken.length < 10) {
+        if (process.env.NODE_ENV === 'production') {
+          return NextResponse.json(
+            {
+              success: false,
+              error: 'Pasarela de cobro SaaS no configurada en producción.',
+            },
+            { status: 503 }
+          )
+        }
         const simulatedUrl = `${baseUrl}/billing/suspended?pay_simulated=true&tenant_id=${payload.tenant_id}&invoice_id=${invoiceId}&amount=${enforcedAmount}`
         return NextResponse.json({
           success: true,
@@ -220,8 +231,9 @@ export async function POST(req: NextRequest) {
       const itemTitle = `Seña Turno ${sanitizeText(payload.court_name, 50)} - CancharClub`
       const externalRef = `cancharclub_booking_${payload.booking_id}`
 
-      // Seguridad: Solo usar el token del club (NUNCA el del Superadmin)
-      const tenantToken = tenant?.mp_access_token
+      // Seguridad: Solo usar el token del club con auto-refresh OAuth (NUNCA el del Superadmin)
+      const refreshedToken = await getOrRefreshTenantMpToken(payload.tenant_id)
+      const tenantToken = refreshedToken || decryptSecretToken(tenant?.mp_access_token)
 
       if (!tenantToken || tenantToken.includes('MOCK') || tenantToken.length < 10) {
         if (process.env.NODE_ENV === 'production') {

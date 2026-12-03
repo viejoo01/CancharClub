@@ -1,0 +1,39 @@
+name: Quality Gate CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  quality:
+    name: TypeScript, ESLint & Deterministic Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: canchas-app
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: canchas-app/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript type check
+        run: npx tsc --noEmit
+
+      - name: ESLint check
+        run: npm run lint
+
+      - name: Run unit, security & billing tests
+        run: npx vitest run --exclude tests/smoke-test-e2e.test.ts

@@ -93,6 +93,14 @@ export async function emitElectronicInvoice(
   config: AfipConfig,
   params: EmitInvoiceParams
 ): Promise<EmitInvoiceResult> {
+  if (process.env.NODE_ENV === 'production' && !process.env.AFIP_WSFE_PROXY_URL) {
+    return {
+      success: false,
+      error:
+        'La emisión de comprobantes con CAE oficial ante ARCA/AFIP (WSFEv1) requiere activar la integración de certificados digitales. El modo homologación está deshabilitado en producción.',
+    }
+  }
+
   try {
     const totalAmount = params.items.reduce((acc, item) => acc + item.total, 0)
     const today = new Date()

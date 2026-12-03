@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest'
 import { calculateInvoiceSurcharge } from '@/lib/billing/dunning'
 import { calculateReactivationFee } from '@/lib/saas-pricing'
 import { mapMpRejectionDetail, isValidLuhn, detectCardBrand } from '@/lib/card-validation'
-import { executeTenantAutoDebit } from '@/actions/saas-billing.actions'
+import { executeTenantAutoDebit } from '@/lib/billing/saas-billing-internal.server'
 
 describe('SaaS Recurring Auto-Debit & Mercado Pago MLA Invariant Suite', () => {
 

@@ -1,6 +1,6 @@
-// CancharClub PWA Service Worker - High-Performance Cache, Offline Contingency, Court Images & Background Sync (v9)
+// CancharClub PWA Service Worker - High-Performance Cache, Offline Contingency, Court Images & Background Sync (v10)
 
-const CACHE_NAME = 'canchar-pwa-v9'
+const CACHE_NAME = 'canchar-pwa-v10'
 const IMAGES_CACHE = 'canchar-images-v1'
 const OFFLINE_URL = '/offline.html'
 
@@ -47,10 +47,11 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(event.request.url)
 
-  // Rutas dinámicas, Server Actions, auth y APIs: NUNCA cachear en SW
+  // Rutas dinámicas, Server Actions, auth, APIs y URLs firmadas privadas: NUNCA cachear en SW
   if (
     url.pathname.startsWith('/api/') || 
     url.pathname.startsWith('/auth/') ||
+    url.pathname.includes('/storage/v1/object/sign/') ||
     url.searchParams.has('_rsc')
   ) {
     return
@@ -76,13 +77,15 @@ self.addEventListener('fetch', (event) => {
     return
   }
 
-  // B. Fotos de canchas, avatares y multimedia (Supabase Storage, _next/image, imágenes locales)
-  // Estrategia Stale-While-Revalidate con soporte offline y respuestas opacas cross-origin
-  const isImageRequest = 
-    event.request.destination === 'image' ||
-    url.pathname.includes('/storage/v1/object/public/') ||
-    url.pathname.startsWith('/_next/image') ||
-    url.pathname.match(/\.(png|jpg|jpeg|webp|svg|ico|avif)$/i)
+  // B. Fotos de canchas, avatares y multimedia (Supabase Storage público, _next/image, imágenes locales)
+  // Estrategia Stale-While-Revalidate con soporte offline y respuestas opacas cross-origin (excluyendo /storage/v1/object/sign/)
+  const isImageRequest =
+    !url.pathname.includes('/storage/v1/object/sign/') && (
+      event.request.destination === 'image' ||
+      url.pathname.includes('/storage/v1/object/public/') ||
+      url.pathname.startsWith('/_next/image') ||
+      url.pathname.match(/\.(png|jpg|jpeg|webp|svg|ico|avif)$/i)
+    )
 
   if (isImageRequest) {
     event.respondWith(

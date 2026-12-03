@@ -9,7 +9,7 @@ const CRON_ROUTES = {
   "0 18 * * *": "/api/cron/match-reminders",
 };
 
-export default {
+const workerHandler = {
   async fetch(request, env, ctx) {
     return openNextWorker.fetch(request, env, ctx);
   },
@@ -19,7 +19,7 @@ export default {
     const path = CRON_ROUTES[cronSchedule];
     if (path) {
       console.log(`[Cron Trigger] Executing ${path} for schedule: ${cronSchedule}`);
-      const appUrl = env.NEXT_PUBLIC_APP_URL || "https://cancharclub.com.ar";
+      const appUrl = env.NEXT_PUBLIC_APP_URL || "https://www.cancharclub.com.ar";
       const cronUrl = `${appUrl}${path}`;
       const headers = {
         "User-Agent": "Cloudflare-Cron-Trigger",
@@ -30,7 +30,11 @@ export default {
       ctx.waitUntil(
         fetch(cronUrl, { method: "GET", headers })
           .then(async (res) => {
-            console.log(`[Cron Trigger] ${path} executed - Status: ${res.status}`);
+            if (!res.ok) {
+              console.error(`[Cron Trigger] ${path} failed - Status: ${res.status}`);
+            } else {
+              console.log(`[Cron Trigger] ${path} executed - Status: ${res.status}`);
+            }
           })
           .catch((err) => {
             console.error(`[Cron Trigger] ${path} error:`, err);
@@ -41,3 +45,5 @@ export default {
     }
   },
 };
+
+export default workerHandler;

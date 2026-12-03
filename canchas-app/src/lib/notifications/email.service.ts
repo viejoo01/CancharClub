@@ -23,6 +23,10 @@ export async function sendEmail({
   const fromEmail = process.env.RESEND_FROM_EMAIL || 'notificaciones@cancharclub.com.ar'
 
   if (!apiKey) {
+    if (process.env.NODE_ENV === 'production') {
+      console.error('[EmailService] CRITICAL: RESEND_API_KEY no configurada en producción')
+      return { success: false, error: 'Servicio de email transaccional no configurado en producción.' }
+    }
     console.log(`[EMAIL SIMULADO] Destino: ${to} | Asunto: "${subject}"`)
     return { success: true, id: `simulated-${Date.now()}` }
   }

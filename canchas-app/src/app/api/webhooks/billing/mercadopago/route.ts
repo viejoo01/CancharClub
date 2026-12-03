@@ -6,16 +6,20 @@
 
 import { NextResponse, type NextRequest } from 'next/server'
 import { createClient } from '@supabase/supabase-js'
-import crypto from 'crypto'
 import type { MercadoPagoWebhookNotification, MercadoPagoPayment } from '@/types/database'
 import {
   recordAutoDebitAlertInternal,
-  confirmCardSetupFromMercadoPagoPayment,
-  confirmPreapprovalSubscriptionFromMercadoPago,
+  confirmCardSetupFromMercadoPagoPaymentInternal,
+  confirmPreapprovalSubscriptionFromMercadoPagoInternal,
   applyReactivationPaymentInternal,
-} from '@/actions/saas-billing.actions'
+} from '@/lib/billing/saas-billing-internal.server'
+import {
+  verifyMercadoPagoWebhookSignature,
+  isMercadoPagoPingSimulation,
+} from '@/lib/mercadopago/webhook-signature.server'
 import { getArgentinaTodayIso } from '@/lib/utils'
 import { calculateReactivationFee } from '@/lib/saas-pricing'
+import { reportError } from '@/lib/observability/error-reporter'
 
 export const dynamic = 'force-dynamic'
 
@@ -24,60 +28,6 @@ function getSupabase() {
     process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://placeholder.supabase.co',
     process.env.SUPABASE_SERVICE_ROLE_KEY || 'placeholder-service-key'
   )
-}
-
-/**
- * Verifica la autenticidad del webhook de Mercado Pago mediante HMAC-SHA256
- */
-function verifyMercadoPagoSignature(
-  request: NextRequest,
-  rawBody: string,
-  secret: string
-): boolean {
-  try {
-    const xSignature = request.headers.get('x-signature')
-    const xRequestId = request.headers.get('x-request-id')
-
-    if (!xSignature || !xRequestId) return false
-
-    const parts = xSignature.split(',')
-    const tsEntry = parts.find(p => p.startsWith('ts='))
-    const v1Entry = parts.find(p => p.startsWith('v1='))
-
-    if (!tsEntry || !v1Entry) return false
-
-    const ts = tsEntry.split('=')[1]
-    const v1 = v1Entry.split('=')[1]
-
-    // 1. ESCUDO ANTI-REPLAY: Validar que el timestamp no tenga más de 24 horas de antigüedad (permite reintentos legítimos de MP)
-    const tsNumber = parseInt(ts, 10)
-    const tsMs = ts.length === 10 ? tsNumber * 1000 : tsNumber
-    if (isNaN(tsNumber) || Math.abs(Date.now() - tsMs) > 24 * 60 * 60 * 1000) {
-      console.warn('[Billing Webhook] ALERTA: Timestamp expirado o mayor a 24 horas:', ts)
-      return false
-    }
-
-    let dataId: string | undefined
-    try {
-      const body = JSON.parse(rawBody) as MercadoPagoWebhookNotification
-      dataId = body.data?.id
-    } catch {
-      return false
-    }
-
-    const message = `id=${dataId};request-id=${xRequestId};ts=${ts};`
-    const expectedHmac = crypto
-      .createHmac('sha256', secret)
-      .update(message)
-      .digest('hex')
-
-    return crypto.timingSafeEqual(
-      Buffer.from(v1),
-      Buffer.from(expectedHmac)
-    )
-  } catch {
-    return false
-  }
 }
 
 /**
@@ -130,19 +80,10 @@ export async function handleBillingWebhook(request: NextRequest, preReadRawBody?
     }
 
     const rawNotif = notification as Record<string, unknown>
-    const notifData = (notification.data || {}) as Record<string, unknown>
 
     // ── Detección de Simulación de Prueba del Panel de Desarrolladores de Mercado Pago ──
     const queryId = request.nextUrl.searchParams.get('id') || request.nextUrl.searchParams.get('data.id')
-    const isSimulation =
-      notifData.id === '123456' ||
-      rawNotif.id === '123456' ||
-      String(notifData.id) === '123456' ||
-      String(rawNotif.id) === '123456' ||
-      rawNotif.date === '2021-11-01T02:02:02Z' ||
-      rawNotif.application_id === '3674151516054628' ||
-      queryId === '123456' ||
-      (rawBody && rawBody.includes('"123456"') && (notification.action === 'updated' || notification.action === 'created'))
+    const isSimulation = isMercadoPagoPingSimulation(notification, rawBody, queryId)
 
     if (isSimulation) {
       console.log('[Billing Webhook] Simulación de prueba de Mercado Pago detectada (ID 123456). Respondiendo HTTP 200 OK.')
@@ -155,15 +96,32 @@ export async function handleBillingWebhook(request: NextRequest, preReadRawBody?
       }, { status: 200 })
     }
 
-    // 1. Verificación de Firma Criptográfica Estricta (Blindaje anti-spoofing)
-    if (xSignature && webhookSecret && webhookSecret !== 'test_webhook_secret') {
-      const isValid = verifyMercadoPagoSignature(request, rawBody, webhookSecret)
-      if (!isValid) {
-        console.warn('[Billing Webhook] Firma X-Signature inválida — descartando procesamiento de forma segura')
-        return NextResponse.json({ received: true, ignored: true, warning: 'Firma inválida' }, { status: 200 })
+    // 1. Verificación de Firma Criptográfica Estricta (Fail-Closed anti-spoofing)
+    const signatureDataId = notification.data?.id ?? (rawNotif.id as string | number | undefined) ?? queryId
+    const xRequestId = request.headers.get('x-request-id')
+
+    if (isProd && (!webhookSecret || webhookSecret === 'test_webhook_secret')) {
+      console.error('[Billing Webhook] SEGURIDAD CRÍTICA: MP_WEBHOOK_SECRET no configurado en producción')
+      return NextResponse.json({ error: 'Webhook secret not configured' }, { status: 500 })
+    }
+
+    if (webhookSecret && webhookSecret !== 'test_webhook_secret') {
+      if (!xSignature && isProd) {
+        console.warn('[Billing Webhook] Notificación sin cabecera X-Signature en producción — rechazada')
+        return NextResponse.json({ error: 'Missing webhook signature' }, { status: 401 })
       }
-    } else if (isProd && !xSignature) {
-      console.warn('[Billing Webhook] Notificación recibida sin cabecera X-Signature. Procediendo bajo arquitectura Fail-Closed con validación estricta en API oficial de MP.')
+      if (xSignature) {
+        const isValid = verifyMercadoPagoWebhookSignature({
+          xSignature,
+          xRequestId,
+          dataId: signatureDataId,
+          secret: webhookSecret,
+        })
+        if (!isValid) {
+          console.warn('[Billing Webhook] Firma X-Signature inválida — rechazando webhook')
+          return NextResponse.json({ error: 'Invalid webhook signature' }, { status: 401 })
+        }
+      }
     }
 
     // Filtrar por eventos de pago y cobros recurrentes de suscripción
@@ -220,8 +178,8 @@ export async function handleBillingWebhook(request: NextRequest, preReadRawBody?
             if (preData?.external_reference?.startsWith('saas_preapproval_')) {
               pTenantId = preData.external_reference.replace('saas_preapproval_', '')
             }
-            if (pTenantId && (preData.status === 'authorized' || preData.status === 'pending')) {
-              await confirmPreapprovalSubscriptionFromMercadoPago(pTenantId, preapprovalId, { skipAuth: true })
+            if (pTenantId && preData.status === 'authorized') {
+              await confirmPreapprovalSubscriptionFromMercadoPagoInternal(pTenantId, preapprovalId)
               return NextResponse.json({ received: true, preapproval: true, tenant_id: pTenantId, status: preData.status })
             }
           }
@@ -237,6 +195,9 @@ export async function handleBillingWebhook(request: NextRequest, preReadRawBody?
       const authorizedPaymentId = String(paymentId)
 
       if (!platformAccessToken || platformAccessToken.startsWith('TEST-0000000000000000')) {
+        if (isProd) {
+          return NextResponse.json({ error: 'Billing gateway not configured' }, { status: 503 })
+        }
         console.log(`[Billing Webhook] Modo mock para authorized_payment: ${authorizedPaymentId}`)
         return NextResponse.json({ received: true, mock: true, authorized_payment_id: authorizedPaymentId })
       }
@@ -289,10 +250,9 @@ export async function handleBillingWebhook(request: NextRequest, preReadRawBody?
 
       const resolvedTenantId = tenantRecord.id
       const isApproved =
-        authData.payment?.status === 'approved' ||
-        authData.payment?.status_detail === 'accredited' ||
-        authData.status === 'authorized' ||
-        authData.status === 'approved'
+        (authData.payment?.status === 'approved' &&
+          (!authData.payment?.status_detail || authData.payment?.status_detail === 'accredited')) ||
+        (authData.status === 'approved' && authData.status_detail === 'accredited')
 
       const nowIso = new Date().toISOString()
       const amountNum = Number(authData.amount) || Number(authData.transaction_amount) || 0
@@ -312,17 +272,18 @@ export async function handleBillingWebhook(request: NextRequest, preReadRawBody?
             processed_at: nowIso,
           }, { onConflict: 'payment_id' })
 
-        // 2. Saldar o crear la factura mensual en tenant_invoices
-        const now = new Date()
-        const currentMonth = now.getMonth() + 1
-        const currentYear = now.getFullYear()
+        // 2. Saldar o crear la factura mensual más antigua pendiente en tenant_invoices (en horario Argentina)
+        const [currentYearStr, currentMonthStr] = getArgentinaTodayIso().split('-')
+        const currentMonth = Number(currentMonthStr)
+        const currentYear = Number(currentYearStr)
 
         const { data: unpaidInv } = await supabase
           .from('tenant_invoices')
           .select('id')
           .eq('tenant_id', resolvedTenantId)
           .in('status', ['UNPAID', 'DRAFT'])
-          .order('created_at', { ascending: false })
+          .order('due_date', { ascending: true })
+          .order('created_at', { ascending: true })
           .limit(1)
           .maybeSingle()
 
@@ -562,7 +523,7 @@ export async function handleBillingWebhook(request: NextRequest, preReadRawBody?
 
       if (isCardLinkApproved) {
         console.log(`[Billing Webhook] ✅ Vinculación de tarjeta para club ${resolvedTenantId} aprobada (Pago #${payment.id})`)
-        await confirmCardSetupFromMercadoPagoPayment(resolvedTenantId, String(payment.id), { skipAuth: true })
+        await confirmCardSetupFromMercadoPagoPaymentInternal(resolvedTenantId, String(payment.id))
         return NextResponse.json({ received: true, card_linked: true, tenant_id: resolvedTenantId })
       } else {
         return NextResponse.json({ received: true, card_linked: false, status: payment.status })
@@ -777,7 +738,7 @@ export async function handleBillingWebhook(request: NextRequest, preReadRawBody?
       duration_ms: duration,
     })
   } catch (err: unknown) {
-    console.error('[Billing Webhook] Error no controlado en webhook:', err)
+    await reportError(err, { area: 'webhook.billing.mercadopago' })
     return NextResponse.json(
       { error: 'Error interno en webhook', detail: err instanceof Error ? err.message : String(err) },
       { status: 500 }

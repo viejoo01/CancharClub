@@ -17,16 +17,20 @@ import { createClient } from '@supabase/supabase-js'
 import { MercadoPagoConfig, Payment } from 'mercadopago'
 import { releaseBookingLock } from '@/lib/redis'
 import { sendBookingConfirmationToPlayer, sendNewBookingAlertToClub } from '@/lib/notifications/email.service'
-import { sendAutomatedBookingConfirmation } from '@/actions/whatsapp-bot.actions'
-import { recordClubNotification } from '@/actions/notifications.actions'
-import { invalidateCalendarBookingsCache } from '@/actions/club.actions'
+import { sendAutomatedBookingConfirmationInternal } from '@/lib/whatsapp-bot-internal.server'
+import { recordClubNotification } from '@/lib/notifications/club-notifications.server'
+import { invalidateCalendarBookingsCache } from '@/lib/cache/server-caches.server'
 import type {
   MercadoPagoWebhookNotification,
   MercadoPagoPayment,
 } from '@/types/database'
 import { handleBillingWebhook } from '@/app/api/webhooks/billing/mercadopago/route'
 import { sendWhatsAppMessage } from '@/lib/whatsapp'
-import crypto from 'crypto'
+import {
+  verifyMercadoPagoWebhookSignature,
+  isMercadoPagoPingSimulation,
+} from '@/lib/mercadopago/webhook-signature.server'
+import { decryptSecretToken } from '@/lib/crypto/token-cipher.server'
 
 export const dynamic = 'force-dynamic'
 
@@ -39,70 +43,6 @@ function getSupabase() {
     process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://placeholder.supabase.co',
     process.env.SUPABASE_SERVICE_ROLE_KEY || 'placeholder-service-key'
   )
-}
-
-// ─── Verificación de firma de Mercado Pago ────────────────────────────────────
-
-/**
- * Verifica la autenticidad del webhook usando el header X-Signature de MP.
- * Documentación: https://www.mercadopago.com.ar/developers/es/docs/notifications/webhooks
- *
- * La firma tiene el formato: ts=<timestamp>,v1=<hmac_sha256>
- * El mensaje a firmar es: id=<data.id>;request-id=<X-Request-Id>;ts=<ts>;
- */
-function verifyMercadoPagoSignature(
-  request: NextRequest,
-  rawBody: string,
-  secret: string
-): boolean {
-  try {
-    const xSignature = request.headers.get('x-signature')
-    const xRequestId = request.headers.get('x-request-id')
-
-    if (!xSignature || !xRequestId) return false
-
-    const parts = xSignature.split(',')
-    const tsEntry = parts.find(p => p.startsWith('ts='))
-    const v1Entry = parts.find(p => p.startsWith('v1='))
-
-    if (!tsEntry || !v1Entry) return false
-
-    const ts = tsEntry.split('=')[1]
-    const v1 = v1Entry.split('=')[1]
-
-    // 1. ESCUDO ANTI-REPLAY: Validar que el timestamp no tenga más de 24 horas de antigüedad (permite reintentos legítimos de MP)
-    const tsNumber = parseInt(ts, 10)
-    const tsMs = ts.length === 10 ? tsNumber * 1000 : tsNumber
-    if (isNaN(tsNumber) || Math.abs(Date.now() - tsMs) > 24 * 60 * 60 * 1000) {
-      console.warn('[MP Webhook] ALERTA: Timestamp expirado o mayor a 24 horas:', ts)
-      return false
-    }
-
-    // Parsear el id del data del body
-    let dataId: string | undefined
-    try {
-      const body = JSON.parse(rawBody) as MercadoPagoWebhookNotification
-      dataId = body.data?.id
-    } catch {
-      return false
-    }
-
-    // Mensaje que MP firma
-    const message = `id=${dataId};request-id=${xRequestId};ts=${ts};`
-
-    const expectedHmac = crypto
-      .createHmac('sha256', secret)
-      .update(message)
-      .digest('hex')
-
-    // Comparación segura ante timing attacks
-    return crypto.timingSafeEqual(
-      Buffer.from(v1),
-      Buffer.from(expectedHmac)
-    )
-  } catch {
-    return false
-  }
 }
 
 // ─── Consultar pago en API de MP ──────────────────────────────────────────────
@@ -160,20 +100,9 @@ export async function POST(request: NextRequest) {
     console.warn('[MP Webhook] Body no es JSON válido, verificando searchParams')
   }
 
-  const rawNotif = notification as Record<string, unknown>
-  const notifData = (notification.data || {}) as Record<string, unknown>
-
   // ── Detección de Simulación de Prueba del Panel de Desarrolladores de Mercado Pago ──
   const queryId = request.nextUrl.searchParams.get('id') || request.nextUrl.searchParams.get('data.id')
-  const isSimulation =
-    notifData.id === '123456' ||
-    rawNotif.id === '123456' ||
-    String(notifData.id) === '123456' ||
-    String(rawNotif.id) === '123456' ||
-    rawNotif.date === '2021-11-01T02:02:02Z' ||
-    rawNotif.application_id === '3674151516054628' ||
-    queryId === '123456' ||
-    (rawBody && rawBody.includes('"123456"') && (notification.action === 'updated' || notification.action === 'created'))
+  const isSimulation = isMercadoPagoPingSimulation(notification, rawBody, queryId)
 
   if (isSimulation) {
     console.log('[MP Webhook] Simulación de prueba de Mercado Pago detectada (ID 123456). Respondiendo HTTP 200 OK.')
@@ -186,6 +115,7 @@ export async function POST(request: NextRequest) {
     }, { status: 200 })
   }
 
+  const rawNotif = notification as Record<string, unknown>
   const queryType = request.nextUrl.searchParams.get('type') || request.nextUrl.searchParams.get('topic')
 
   // Si es un evento de suscripciones SaaS / abonos mensuales de clubes, enrutar directamente al motor de billing
@@ -221,20 +151,37 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ received: true, skipped: 'missing_payment_id' }, { status: 200 })
   }
 
-  // ── Verificar firma usando el secret de la plataforma (para webhooks de APP con x-signature) ─
+  const paymentIdStr = String(paymentId)
+
+  // ── Verificar firma usando el secret de la plataforma (fail-closed) ─────────
   const webhookSecret = process.env.MP_WEBHOOK_SECRET
   const xSignature = request.headers.get('x-signature')
-  if (xSignature && webhookSecret && webhookSecret !== 'test_webhook_secret') {
-    const isValid = verifyMercadoPagoSignature(request, rawBody, webhookSecret)
-    if (!isValid) {
-      console.warn('[MP Webhook] Firma inválida o no coincidente — descartando procesamiento de forma segura')
-      return NextResponse.json({ received: true, ignored: true, warning: 'Invalid signature' }, { status: 200 })
-    }
-  } else if (process.env.NODE_ENV === 'production' && !webhookSecret) {
+  const xRequestId = request.headers.get('x-request-id')
+  const isProd = process.env.NODE_ENV === 'production'
+
+  if (isProd && (!webhookSecret || webhookSecret === 'test_webhook_secret')) {
     console.error('[MP Webhook] ALERTA DE SEGURIDAD: MP_WEBHOOK_SECRET no configurado en producción')
+    return NextResponse.json({ error: 'Webhook secret not configured' }, { status: 500 })
   }
 
-  const paymentIdStr = String(paymentId)
+  if (webhookSecret && webhookSecret !== 'test_webhook_secret') {
+    if (!xSignature && isProd) {
+      console.warn('[MP Webhook] Petición sin cabecera X-Signature en producción — rechazada')
+      return NextResponse.json({ error: 'Missing webhook signature' }, { status: 401 })
+    }
+    if (xSignature) {
+      const isValid = verifyMercadoPagoWebhookSignature({
+        xSignature,
+        xRequestId,
+        dataId: paymentIdStr,
+        secret: webhookSecret,
+      })
+      if (!isValid) {
+        console.warn('[MP Webhook] Firma inválida o no coincidente — rechazando webhook')
+        return NextResponse.json({ error: 'Invalid webhook signature' }, { status: 401 })
+      }
+    }
+  }
 
   // ── Fast-path idempotencia: Si el evento está en vuelo o ya fue asentado ─────
   if (IN_FLIGHT_WEBHOOKS.has(paymentIdStr)) {
@@ -285,7 +232,10 @@ export async function POST(request: NextRequest) {
       .maybeSingle()
 
     if (tenantDirect?.mp_access_token && tenantDirect.mp_access_token.length > 10) {
-      payment = await fetchMPPayment(paymentId, tenantDirect.mp_access_token)
+      const plainDirectToken = decryptSecretToken(tenantDirect.mp_access_token)
+      if (plainDirectToken) {
+        payment = await fetchMPPayment(paymentId, plainDirectToken)
+      }
     }
   }
 
@@ -305,7 +255,10 @@ export async function POST(request: NextRequest) {
         .maybeSingle()
 
       if (tFromB?.mp_access_token && tFromB.mp_access_token.length > 10) {
-        payment = await fetchMPPayment(paymentId, tFromB.mp_access_token)
+        const plainBookingTenantToken = decryptSecretToken(tFromB.mp_access_token)
+        if (plainBookingTenantToken) {
+          payment = await fetchMPPayment(paymentId, plainBookingTenantToken)
+        }
       }
     }
   }
@@ -320,7 +273,10 @@ export async function POST(request: NextRequest) {
       .maybeSingle()
 
     if (tenantByCollector?.mp_access_token && tenantByCollector.mp_access_token.length > 10) {
-      payment = await fetchMPPayment(paymentId, tenantByCollector.mp_access_token)
+      const plainCollectorToken = decryptSecretToken(tenantByCollector.mp_access_token)
+      if (plainCollectorToken) {
+        payment = await fetchMPPayment(paymentId, plainCollectorToken)
+      }
       if (payment) {
         console.log(`[MP Webhook] Pago ${paymentId} resuelto inmediatamente por collector_id ${incomingCollectorId} (club ${tenantByCollector.id})`)
       }
@@ -341,13 +297,15 @@ export async function POST(request: NextRequest) {
       .not('mp_access_token', 'is', null)
       .limit(60)
 
-    const validTenants = (clubTenants ?? []).filter(t => t.mp_access_token && t.mp_access_token.length > 10)
+    const validTenants = (clubTenants ?? [])
+      .map((t) => ({ id: t.id, plainToken: decryptSecretToken(t.mp_access_token) }))
+      .filter((t): t is { id: string; plainToken: string } => Boolean(t.plainToken && t.plainToken.length > 10))
     const BATCH_SIZE = 5
 
     for (let i = 0; i < validTenants.length; i += BATCH_SIZE) {
       const batch = validTenants.slice(i, i + BATCH_SIZE)
       const results = await Promise.allSettled(
-        batch.map(t => fetchMPPayment(paymentId, t.mp_access_token!))
+        batch.map(t => fetchMPPayment(paymentId, t.plainToken))
       )
       for (let j = 0; j < results.length; j++) {
         const res = results[j]
@@ -870,7 +828,7 @@ export async function POST(request: NextRequest) {
       }
 
       // Despachar confirmación automática por WhatsApp Bot (no bloqueante)
-      sendAutomatedBookingConfirmation(booking.id).catch((waErr) => {
+      sendAutomatedBookingConfirmationInternal(booking.id).catch((waErr) => {
         console.warn('[MP Webhook] WhatsApp bot dispatch warning:', waErr)
       })
 

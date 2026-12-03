@@ -13,10 +13,10 @@
 import { createServiceClient } from '@/lib/supabase/server'
 import { revalidatePath } from 'next/cache'
 import { resolveEffectiveTenantId, assertTenantMember } from '@/lib/auth-security'
+import { recordClubNotification } from '@/lib/notifications/club-notifications.server'
 import type {
   ClubNotification,
   NotificationCategory,
-  NotificationType,
   NotificationsStats,
 } from '@/types/notifications'
 import { isAbonoBooking } from '@/lib/utils'
@@ -97,49 +97,6 @@ async function saveReadState(
   }
 }
 
-/**
- * Registra explícitamente una notificación en el log del club.
- */
-export async function recordClubNotification(params: {
-  tenantId: string
-  type: NotificationType
-  category: NotificationCategory
-  title: string
-  message: string
-  metadata?: Record<string, unknown>
-  createdAt?: string
-}): Promise<ClubNotification | null> {
-  try {
-    const notificationId = `notif-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`
-    const notif: ClubNotification = {
-      id: notificationId,
-      tenant_id: params.tenantId,
-      type: params.type,
-      category: params.category,
-      title: params.title,
-      message: params.message,
-      created_at: params.createdAt || new Date().toISOString(),
-      read: false,
-      metadata: params.metadata || {},
-    }
-
-    const supabase = await createServiceClient()
-    await supabase.from('audit_log').insert({
-      tenant_id: params.tenantId,
-      action: 'CLUB_NOTIFICATION',
-      table_name: 'notifications',
-      record_id: notificationId,
-      new_data: notif,
-      created_at: notif.created_at,
-    })
-
-    return notif
-  } catch (err) {
-    console.warn('[recordClubNotification] Warning recording notification:', err)
-    return null
-  }
-}
-
 // Cache en memoria en servidor para notificaciones recientes (25s)
 const notifsCache = new Map<string, { data: { notifications: ClubNotification[]; stats: NotificationsStats }; expiresAt: number }>()
 
@@ -150,7 +107,7 @@ interface RawNotifsCacheEntry {
 }
 const rawNotifsCache = new Map<string, RawNotifsCacheEntry>()
 
-export async function invalidateClubNotificationsCache(tenantId?: string | null) {
+async function invalidateClubNotificationsCache(tenantId?: string | null) {
   if (tenantId) {
     rawNotifsCache.delete(tenantId)
     for (const key of Array.from(notifsCache.keys())) {
@@ -187,19 +144,19 @@ export async function getClubNotificationsAction(params?: {
       }
     }
 
-    const cacheKey = `${effectiveTenantId}_${params?.category || 'ALL'}_${params?.limit || 100}_${params?.search || ''}_${Boolean(params?.unreadOnly)}`
-    if (!params?.bypassCache) {
-      const cached = notifsCache.get(cacheKey)
-      if (cached && cached.expiresAt > Date.now()) {
-        return cached.data
-      }
-    }
-
     const auth = await assertTenantMember(effectiveTenantId)
     if (!auth.authorized) {
       return {
         notifications: [],
         stats: { total: 0, unread: 0, bookingsCount: 0, paymentsCount: 0, alertsCount: 0, systemCount: 0 },
+      }
+    }
+
+    const cacheKey = `${effectiveTenantId}_${params?.category || 'ALL'}_${params?.limit || 100}_${params?.search || ''}_${Boolean(params?.unreadOnly)}`
+    if (!params?.bypassCache) {
+      const cached = notifsCache.get(cacheKey)
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.data
       }
     }
 

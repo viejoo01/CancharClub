@@ -41,10 +41,7 @@ interface ExecutiveSplitDashboardProps {
 
 export function ExecutiveSplitDashboard({
   tenantId,
-  tenantSlug,
-  tenantName,
   courts,
-  hasBankConfigured,
   initialBookings,
   initialDate,
   initialVenueId,

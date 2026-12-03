@@ -189,7 +189,7 @@ export default function CourtOrderPage({
         items: orderItems,
         total_ars: totalArs,
         payment_method: paymentMethod,
-        payment_status: paymentMethod === 'TRANSFER' ? 'PAID' : 'PENDING',
+        payment_status: 'PENDING',
         notes: notes.trim() || undefined,
       })
 
@@ -214,7 +214,7 @@ export default function CourtOrderPage({
             total_ars: totalArs,
             status: 'PENDING',
             payment_method: paymentMethod,
-            payment_status: paymentMethod === 'TRANSFER' ? 'PAID' : 'PENDING',
+            payment_status: 'PENDING',
             created_at: new Date().toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }),
             notes: notes.trim() || null,
           }

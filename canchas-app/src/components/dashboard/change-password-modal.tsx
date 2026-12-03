@@ -52,6 +52,11 @@ export function ChangePasswordModal({
     e.preventDefault()
     setErrorMsg(null)
 
+    if (!currentPassword.trim()) {
+      setErrorMsg('Ingresá tu contraseña actual para confirmar el cambio.')
+      return
+    }
+
     if (!isLengthValid) {
       setErrorMsg('La nueva contraseña debe tener al menos 8 caracteres.')
       return
@@ -65,7 +70,7 @@ export function ChangePasswordModal({
     setLoading(true)
     try {
       const res = await changeOwnPassword({
-        currentPassword: currentPassword.trim() || undefined,
+        currentPassword: currentPassword.trim(),
         newPassword: newPassword.trim(),
       })
 
@@ -154,7 +159,6 @@ export function ChangePasswordModal({
                 <Lock className="w-3.5 h-3.5 text-slate-400" />
                 <span>Contraseña Actual</span>
               </label>
-              <span className="text-[11px] text-slate-500">(Opcional si es primer cambio)</span>
             </div>
             <div className="relative">
               <input
@@ -163,6 +167,7 @@ export function ChangePasswordModal({
                 value={currentPassword}
                 onChange={(e) => setCurrentPassword(e.target.value)}
                 autoComplete="current-password"
+                required
                 className="w-full px-3.5 py-2.5 pr-10 bg-slate-800/80 border border-slate-700 rounded-xl text-sm text-white placeholder-slate-500 focus:outline-hidden focus:border-amber-500 focus:ring-1 focus:ring-amber-500 transition-colors"
               />
               <button

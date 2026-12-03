@@ -1,49 +1,50 @@
 import { NextResponse } from 'next/server'
 import { MercadoPagoConfig, PreApproval } from 'mercadopago'
-import { createClient, createServiceClient } from '@/lib/supabase/server'
-
-const mpAccessToken = process.env.MP_SUPERADMIN_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN || ''
-const mpClient = new MercadoPagoConfig({ 
-  accessToken: mpAccessToken || 'TEST-0000000000000000'
-})
+import { createServiceClient } from '@/lib/supabase/server'
+import { assertTenantAdmin } from '@/lib/auth-security'
+import { getClubBillingSummaryInternal } from '@/lib/billing/saas-billing-internal.server'
 
 export async function POST(req: Request) {
   try {
-    const { token, paymentMethodId } = await req.json()
-    const supabase = await createClient()
+    const body = (await req.json()) as { token?: unknown; paymentMethodId?: unknown }
+    const token = typeof body.token === 'string' ? body.token.trim() : ''
+    const paymentMethodId = typeof body.paymentMethodId === 'string' ? body.paymentMethodId.trim() : ''
 
-    // 1. Obtener datos del tenant logueado
-    const { data: { user } } = await supabase.auth.getUser()
-    if (!user) {
-      return NextResponse.json({ error: 'No autorizado' }, { status: 401 })
+    if (!token) {
+      return NextResponse.json({ error: 'Falta el token de tarjeta para realizar la vinculación.' }, { status: 400 })
     }
 
-    // Buscar tenant por email de usuario o por profiles.tenant_id
-    let { data: tenant } = await supabase
+    const auth = await assertTenantAdmin()
+    if (!auth.authorized || !auth.user?.tenantId) {
+      return NextResponse.json({ error: auth.error || 'Requiere permisos de Dueño del Club (TENANT_ADMIN).' }, { status: 403 })
+    }
+
+    const mpAccessToken = process.env.MP_SUPERADMIN_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN || ''
+    if (!mpAccessToken || mpAccessToken.startsWith('TEST-0000000000000000')) {
+      return NextResponse.json(
+        { error: 'Pasarela oficial de débito automático no configurada en el servidor.' },
+        { status: 503 }
+      )
+    }
+
+    const serviceClient = await createServiceClient()
+    const { data: tenant } = await serviceClient
       .from('tenants')
       .select('id, name, email, trial_ends_at, description')
-      .eq('email', user.email)
+      .eq('id', auth.user.tenantId)
       .maybeSingle()
 
     if (!tenant) {
-      const { data: profile } = await supabase
-        .from('profiles')
-        .select('tenant_id')
-        .eq('id', user.id)
-        .maybeSingle()
-
-      if (profile?.tenant_id) {
-        const { data: t } = await supabase
-          .from('tenants')
-          .select('id, name, email, trial_ends_at, description')
-          .eq('id', profile.tenant_id)
-          .maybeSingle()
-        tenant = t
-      }
+      return NextResponse.json({ error: 'Club no encontrado' }, { status: 404 })
     }
 
-    if (!tenant) {
-      return NextResponse.json({ error: 'Club no encontrado' }, { status: 404 })
+    const summary = await getClubBillingSummaryInternal(tenant.id)
+    const transactionAmount = Number(summary.pricing?.monthlyFeeArs) || 0
+    if (transactionAmount <= 0) {
+      return NextResponse.json(
+        { error: 'Configurá primero las tarifas de tus canchas para calcular tu cuota mensual antes de vincular la tarjeta.' },
+        { status: 400 }
+      )
     }
 
     // Calcular fecha del primer cobro (fin de los 15 días de prueba)
@@ -51,7 +52,8 @@ export async function POST(req: Request) {
       ? new Date(tenant.trial_ends_at).toISOString()
       : new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toISOString()
 
-    // 2. Crear contrato PreApproval en Mercado Pago con fecha diferida
+    // 2. Crear contrato PreApproval en Mercado Pago con fecha diferida e idempotencia
+    const mpClient = new MercadoPagoConfig({ accessToken: mpAccessToken })
     const preapproval = new PreApproval(mpClient)
     const mpSubscription = await preapproval.create({
       body: {
@@ -61,12 +63,15 @@ export async function POST(req: Request) {
         auto_recurring: {
           frequency: 1,
           frequency_type: 'months',
-          transaction_amount: 100000, // Monto del plan base
+          transaction_amount: transactionAmount,
           currency_id: 'ARS',
           start_date: startDate // MP no debita hoy; programa el primer cobro para esta fecha
         },
         card_token_id: token,
         status: 'authorized'
+      },
+      requestOptions: {
+        idempotencyKey: `link_card_${tenant.id}_${Date.now()}`
       }
     })
 
@@ -77,7 +82,6 @@ export async function POST(req: Request) {
     }
 
     // 3. Persistir el ID permanente de suscripción en Supabase
-    const serviceClient = await createServiceClient()
     let meta: Record<string, unknown> = {}
     if (tenant.description) {
       try {

@@ -8,7 +8,7 @@ import { createServiceClient } from '@/lib/supabase/server'
 import { revalidatePath } from 'next/cache'
 import { resolveEffectiveTenantId, assertTenantMember } from '@/lib/auth-security'
 import { sanitizeText } from '@/lib/sanitize'
-import { invalidateDailyCashReportCache } from './analytics.actions'
+import { invalidateDailyCashReportCache } from '@/lib/cache/server-caches.server'
 
 export interface AccountMovement {
   id: string
@@ -37,14 +37,6 @@ export interface CustomerAccount {
 const customerAccountsCache = new Map<string, { data: CustomerAccount[]; timestamp: number }>()
 const CUENTA_CORRIENTE_CACHE_TTL_MS = 60000
 
-export async function invalidateCustomerAccountsCache(tenantId?: string) {
-  if (tenantId) {
-    customerAccountsCache.delete(tenantId)
-  } else {
-    customerAccountsCache.clear()
-  }
-}
-
 // ─── Listar Cuentas Corrientes del Club ──────────────────────────────────────
 
 export async function getCustomerAccounts(tenantId?: string): Promise<CustomerAccount[]> {
@@ -52,13 +44,13 @@ export async function getCustomerAccounts(tenantId?: string): Promise<CustomerAc
     const effectiveTenantId = await resolveEffectiveTenantId(tenantId)
     if (!effectiveTenantId) return []
 
+    const auth = await assertTenantMember(effectiveTenantId)
+    if (!auth.authorized) return []
+
     const cached = customerAccountsCache.get(effectiveTenantId)
     if (cached && Date.now() - cached.timestamp < CUENTA_CORRIENTE_CACHE_TTL_MS) {
       return cached.data
     }
-
-    const auth = await assertTenantMember(effectiveTenantId)
-    if (!auth.authorized) return []
 
     const supabase = await createServiceClient()
 

@@ -414,8 +414,15 @@ export function getArgentinaDateStr(now: Date = new Date()): string {
  */
 export function parseArgentinaDate(startsAt: string): Date {
   if (!startsAt) return new Date(NaN)
-  const hasTimezone = startsAt.includes('Z') || startsAt.includes('+') || (startsAt.length > 10 && startsAt.slice(10).includes('-'))
-  const normalized = hasTimezone ? startsAt : `${startsAt}-03:00`
+  const trimmed = startsAt.trim()
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return new Date(`${trimmed}T00:00:00-03:00`)
+  }
+  const hasTimezone =
+    trimmed.includes('Z') ||
+    trimmed.includes('+') ||
+    (trimmed.length > 10 && trimmed.slice(10).includes('-'))
+  const normalized = hasTimezone ? trimmed : `${trimmed}-03:00`
   return new Date(normalized)
 }
 
@@ -493,5 +500,49 @@ export function isAbonoBooking(booking?: {
   // Etiquetas explícitas de abonados fijos (evita falsos positivos por 'abono en efectivo' o 'telefono fijo')
   return /(?:\[ABONO SEMANAL FIJO\]|\[ABONO FIJO\]|\[TURNO FIJO\]|^ABONO FIJO:|^TURNO FIJO:|\bABONO FIJO\b|\bTURNO FIJO\b)/i.test(notes)
 }
+
+/**
+ * Extrae únicamente una descripción pública segura desde `tenants.description` para SEO / OpenGraph / JSON-LD.
+ * Previene la fuga del JSON interno de configuración del club en buscadores.
+ */
+export function extractPublicClubDescription(
+  rawDescription: string | null | undefined,
+  maxLength = 280
+): string | null {
+  if (!rawDescription || typeof rawDescription !== 'string') return null
+  const trimmed = rawDescription.trim()
+  if (!trimmed) return null
+
+  const clipText = (text: string): string | null => {
+    const normalized = text.replace(/\s+/g, ' ').trim()
+    if (!normalized) return null
+    if (normalized.length <= maxLength) return normalized
+    return `${normalized.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`
+  }
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>
+        for (const key of ['public_description', 'bio', 'about']) {
+          const val = record[key]
+          if (typeof val === 'string') {
+            const candidate = val.trim()
+            if (candidate && !candidate.startsWith('{') && !candidate.startsWith('[')) {
+              return clipText(candidate)
+            }
+          }
+        }
+      }
+    } catch {
+      return null
+    }
+    return null
+  }
+
+  return clipText(trimmed)
+}
+
 
 

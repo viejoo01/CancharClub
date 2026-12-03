@@ -530,22 +530,13 @@ export async function getSuperadminUsers(): Promise<{ success: boolean; data: Su
       return { success: false, data: [] }
     }
 
-    // Obtener emails, teléfonos y contraseñas asignadas desde auth.users (requiere service role)
     const { data: authList } = await supabase.auth.admin.listUsers({ page: 1, perPage: 1000 })
     const emailMap: Record<string, string> = {}
     const phoneMap: Record<string, string> = {}
-    const passwordMap: Record<string, string> = {}
     if (authList?.users) {
-      authList.users.forEach(u => { 
+      authList.users.forEach(u => {
         emailMap[u.id] = u.email || ''
         phoneMap[u.id] = (u.user_metadata?.phone as string) || ''
-        const pwd = (u.user_metadata?.assigned_password as string) ||
-                    (u.user_metadata?.initial_password as string) ||
-                    (u.user_metadata?.password as string) ||
-                    (u.app_metadata?.assigned_password as string) ||
-                    (u.app_metadata?.initial_password as string) ||
-                    ''
-        passwordMap[u.id] = pwd
       })
     }
 
@@ -561,7 +552,7 @@ export async function getSuperadminUsers(): Promise<{ success: boolean; data: Su
         tenant_name: t?.name || null,
         tenant_slug: t?.slug || null,
         created_at: p.created_at || '',
-        password: passwordMap[p.id] || '',
+        password: '',
       }
     })
 
@@ -579,7 +570,7 @@ export async function getSuperadminUsers(): Promise<{ success: boolean; data: Su
           tenant_name: (u.user_metadata?.full_name as string) || 'Sin club vinculado',
           tenant_slug: null,
           created_at: u.created_at || '',
-          password: passwordMap[u.id] || '',
+          password: '',
         })
       }
     }
@@ -615,16 +606,17 @@ export async function updateUserPasswordBySuperadmin(
       return { success: false, error: 'Usuario no encontrado' }
     }
 
-    const currentMeta = {
+    const currentMeta: Record<string, unknown> = {
       ...(userData.user.user_metadata || {}),
-      assigned_password: cleanPwd,
-      initial_password: userData.user.user_metadata?.initial_password || cleanPwd,
     }
+    delete currentMeta.assigned_password
+    delete currentMeta.initial_password
 
-    const currentAppMeta = {
+    const currentAppMeta: Record<string, unknown> = {
       ...(userData.user.app_metadata || {}),
-      assigned_password: cleanPwd,
     }
+    delete currentAppMeta.assigned_password
+    delete currentAppMeta.initial_password
 
     const { error: updateErr } = await supabase.auth.admin.updateUserById(userId, {
       password: cleanPwd,
@@ -717,11 +709,6 @@ export async function createUserBySuperadmin(payload: {
       user_metadata: {
         full_name: payload.name,
         phone: payload.phone,
-        assigned_password: cleanPwd,
-        initial_password: cleanPwd,
-      },
-      app_metadata: {
-        assigned_password: cleanPwd,
       },
     })
 
@@ -730,18 +717,19 @@ export async function createUserBySuperadmin(payload: {
         const { data: usersData } = await supabase.auth.admin.listUsers({ page: 1, perPage: 1000 })
         const existingUser = usersData?.users?.find(u => u.email?.toLowerCase() === payload.email.trim().toLowerCase())
         if (existingUser) {
-          const currentMeta = {
+          const currentMeta: Record<string, unknown> = {
             ...(existingUser.user_metadata || {}),
             full_name: payload.name,
             phone: payload.phone,
-            assigned_password: cleanPwd,
-            initial_password: existingUser.user_metadata?.initial_password || cleanPwd,
           }
+          delete currentMeta.assigned_password
+          delete currentMeta.initial_password
 
-          const currentAppMeta = {
+          const currentAppMeta: Record<string, unknown> = {
             ...(existingUser.app_metadata || {}),
-            assigned_password: cleanPwd,
           }
+          delete currentAppMeta.assigned_password
+          delete currentAppMeta.initial_password
 
           await supabase.auth.admin.updateUserById(existingUser.id, {
             password: cleanPwd,
@@ -867,7 +855,7 @@ export async function deleteProfileById(userId: string): Promise<{ success: bool
  * en la API oficial de Mercado Pago para un club.
  * Garantiza con 100% de eficacia que nunca más se realizarán débitos en la tarjeta del titular.
  */
-export async function cancelTenantMercadoPagoSubscription(tenantId: string): Promise<{
+async function cancelTenantMercadoPagoSubscription(tenantId: string): Promise<{
   success: boolean
   cancelledCount: number
   details?: string[]
@@ -1325,7 +1313,7 @@ export async function triggerManualAutoDebitBySuperadmin(tenantId: string): Prom
     return { success: false, status: 'SKIPPED', message: auth.error || 'No autorizado' }
   }
 
-  const { executeTenantAutoDebit } = await import('@/actions/saas-billing.actions')
+  const { executeTenantAutoDebit } = await import('@/lib/billing/saas-billing-internal.server')
   const result = await executeTenantAutoDebit({
     tenantId,
     force: true,

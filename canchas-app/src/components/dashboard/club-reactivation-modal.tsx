@@ -20,8 +20,7 @@ import {
   ExternalLink, 
   PhoneCall, 
   Copy, 
-  Check, 
-  Sparkles
+  Check
 } from 'lucide-react'
 import { formatARS } from '@/lib/utils'
 import { siteConfig } from '@/config/site'
@@ -30,7 +29,6 @@ import {
   type ReactivationFeeDetails 
 } from '@/lib/saas-pricing'
 import { 
-  recordReactivationPaymentAction, 
   createReactivationPreferenceAction 
 } from '@/actions/saas-billing.actions'
 import { toast } from 'sonner'
@@ -52,25 +50,15 @@ export function ClubReactivationModal({
   clubName,
   baseMonthlyFeeArs,
   dueDateStr,
-  onSuccess,
 }: ClubReactivationModalProps) {
-  // Inicializar cálculo automático
-  const initialCalc = calculateReactivationFee(baseMonthlyFeeArs, dueDateStr)
-  
-  // Días de mora (por defecto toma los calculados, con mínimo de 1 si está pausado)
-  const defaultDays = initialCalc.daysOverdue > 0 ? initialCalc.daysOverdue : 3
-  const [daysOverdue, setDaysOverdue] = useState<number>(defaultDays)
-  
   const [isProcessing, setIsProcessing] = useState(false)
   const [copiedAlias, setCopiedAlias] = useState(false)
   const [paymentMethod, setPaymentMethod] = useState<'MP' | 'TRANSFER'>('MP')
 
-  // Recalcular con los días seleccionados
+  // Cálculo oficial de reactivación y recargo por mora (+3% diario en UTC-3)
   const reactivation: ReactivationFeeDetails = calculateReactivationFee(
     baseMonthlyFeeArs,
-    dueDateStr,
-    new Date(),
-    daysOverdue
+    dueDateStr
   )
 
   const handleCopyAlias = () => {
@@ -84,51 +72,19 @@ export function ClubReactivationModal({
   const handlePayMercadoPago = async () => {
     setIsProcessing(true)
     try {
-      const res = await createReactivationPreferenceAction(tenantId, daysOverdue)
-      if (res.success && res.initPoint) {
-        if (res.isSimulated) {
-          // Modo prueba / desarrollo
-          toast.info('Modo demo detectado: Procesando acreditación simulada...')
-          await handleSimulatePayment()
-        } else {
-          toast.info('Abriendo pasarela oficial de Mercado Pago...')
-          window.location.assign(res.initPoint)
-        }
+      const res = await createReactivationPreferenceAction(tenantId)
+      if (res.success && res.initPoint && !res.isSimulated) {
+        toast.info('Abriendo pasarela oficial de Mercado Pago...')
+        window.location.assign(res.initPoint)
       } else {
-        toast.error(res.error || 'Error al iniciar pago con Mercado Pago')
+        toast.error(
+          res.error ||
+            'La pasarela de Mercado Pago no está disponible en este momento. Podés abonar mediante transferencia bancaria.'
+        )
       }
     } catch (err) {
       console.error('Error al conectar con Mercado Pago:', err)
       toast.error('Ocurrió un error al iniciar el checkout')
-    } finally {
-      setIsProcessing(false)
-    }
-  }
-
-  // 2. Simular pago aprobado y reactivar club en tiempo real
-  const handleSimulatePayment = async () => {
-    setIsProcessing(true)
-    try {
-      const res = await recordReactivationPaymentAction({
-        tenantId,
-        totalPaid: reactivation.totalAmount,
-        daysOverdue: reactivation.daysOverdue,
-        surchargeAmount: reactivation.surchargeAmount,
-        paymentMethod: 'SIMULADO',
-        notes: `Reactivación de prueba acreditada: Cuota base ${formatARS(reactivation.baseAmount)} + ${reactivation.daysOverdue} días de mora al 3%/día (+${formatARS(reactivation.surchargeAmount)})`,
-      })
-
-      if (res.success) {
-        toast.success('¡Club Reactivado con Éxito!', {
-          description: `Se levantó la pausa. El portal de reservas públicas de ${clubName} ya está activo. Total saldado: ${formatARS(reactivation.totalAmount)}.`
-        })
-        onClose()
-        if (onSuccess) onSuccess()
-      } else {
-        toast.error('No se pudo reactivar el club en la base de datos')
-      }
-    } catch {
-      toast.error('Error al procesar la reactivación')
     } finally {
       setIsProcessing(false)
     }
@@ -166,90 +122,19 @@ export function ClubReactivationModal({
 
         {/* Desglose de Cálculo: Cuota + 3% diario por mora */}
         <div className="space-y-4 my-2">
-          {/* Selector / Stepper de Días de Mora (Transcurridos desde el vencimiento) */}
-          <div className="p-3.5 rounded-2xl bg-slate-950/70 border border-slate-800 space-y-2.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-slate-300 font-semibold flex items-center gap-1.5">
+          {/* Resumen Oficial de Días de Mora */}
+          <div className="p-3.5 rounded-2xl bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <span className="text-slate-300 font-semibold text-xs flex items-center gap-1.5">
                 <Clock className="w-4 h-4 text-amber-400" />
-                Días transcurridos desde el vencimiento:
+                Días de mora computados
               </span>
-              <span className="text-[11px] text-slate-400 font-mono">
+              <span className="text-[11px] text-slate-400 font-mono block">
                 Venció: <strong className="text-white">{reactivation.dueDate}</strong>
               </span>
             </div>
-
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-1.5">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setDaysOverdue(Math.max(0, daysOverdue - 1))}
-                  className="h-8 w-8 p-0 border-slate-700 bg-slate-900 text-slate-300 hover:text-white rounded-lg text-sm font-bold cursor-pointer"
-                >
-                  -
-                </Button>
-                <div className="px-3.5 py-1 rounded-lg bg-slate-900 border border-slate-700 font-mono font-bold text-sm text-amber-400 min-w-17.5 text-center">
-                  {daysOverdue} {daysOverdue === 1 ? 'día' : 'días'}
-                </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setDaysOverdue(daysOverdue + 1)}
-                  className="h-8 w-8 p-0 border-slate-700 bg-slate-900 text-slate-300 hover:text-white rounded-lg text-sm font-bold cursor-pointer"
-                >
-                  +
-                </Button>
-              </div>
-
-              {/* Botones de ajuste rápido */}
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => setDaysOverdue(1)}
-                  className={`px-2 py-1 rounded-md text-[11px] font-mono border transition-all cursor-pointer ${
-                    daysOverdue === 1
-                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
-                      : 'bg-slate-900/60 text-slate-400 border-slate-800 hover:text-white'
-                  }`}
-                >
-                  1d (+3%)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDaysOverdue(3)}
-                  className={`px-2 py-1 rounded-md text-[11px] font-mono border transition-all cursor-pointer ${
-                    daysOverdue === 3
-                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
-                      : 'bg-slate-900/60 text-slate-400 border-slate-800 hover:text-white'
-                  }`}
-                >
-                  3d (+9%)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDaysOverdue(5)}
-                  className={`px-2 py-1 rounded-md text-[11px] font-mono border transition-all cursor-pointer ${
-                    daysOverdue === 5
-                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
-                      : 'bg-slate-900/60 text-slate-400 border-slate-800 hover:text-white'
-                  }`}
-                >
-                  5d (+15%)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDaysOverdue(10)}
-                  className={`px-2 py-1 rounded-md text-[11px] font-mono border transition-all cursor-pointer ${
-                    daysOverdue === 10
-                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
-                      : 'bg-slate-900/60 text-slate-400 border-slate-800 hover:text-white'
-                  }`}
-                >
-                  10d (+30%)
-                </button>
-              </div>
+            <div className="px-3.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono font-bold text-sm text-amber-400">
+              {reactivation.daysOverdue} {reactivation.daysOverdue === 1 ? 'día' : 'días'}
             </div>
           </div>
 
@@ -347,17 +232,6 @@ export function ClubReactivationModal({
                     </>
                   )}
                 </Button>
-
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={handleSimulatePayment}
-                  disabled={isProcessing}
-                  className="w-full border-emerald-500/40 bg-emerald-950/20 text-emerald-300 hover:bg-emerald-500/20 hover:text-emerald-200 font-bold text-xs h-10 rounded-xl flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>Acreditar Pago Inmediato (Modo Prueba / Simulación)</span>
-                </Button>
               </div>
 
               <p className="text-[10px] text-center text-slate-400">
@@ -409,16 +283,6 @@ export function ClubReactivationModal({
                   <PhoneCall className="w-4 h-4" />
                   <span>Enviar Comprobante por WhatsApp</span>
                 </a>
-
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={handleSimulatePayment}
-                  disabled={isProcessing}
-                  className="sm:w-1/2 border-slate-700 text-slate-300 hover:text-white text-xs h-11 rounded-xl cursor-pointer"
-                >
-                  <span>Reactivar de prueba</span>
-                </Button>
               </div>
             </div>
           )}

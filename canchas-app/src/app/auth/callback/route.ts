@@ -32,7 +32,9 @@ export async function GET(request: Request) {
               secure: isProd,
             }
             response.cookies.set('canchar_tenant_id', profile.tenant_id, cookieOpts)
-            response.cookies.set('demo_tenant_id', profile.tenant_id, cookieOpts)
+            if (!isProd) {
+              response.cookies.set('demo_tenant_id', profile.tenant_id, cookieOpts)
+            }
           }
         } catch (profileErr) {
           console.warn('[auth/callback] No se pudo obtener el tenant_id inicial del perfil:', profileErr)

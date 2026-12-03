@@ -8,7 +8,7 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import { createServiceClient } from '@/lib/supabase/server'
 import { verifyCronRequest } from '@/lib/cron-auth'
-import { rollForwardActiveRecurringSlots } from '@/actions/recurring-slots.actions'
+import { rollForwardActiveRecurringSlotsInternal } from '@/lib/recurring-slots.server'
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
@@ -45,7 +45,7 @@ async function handleRollforward(request: NextRequest) {
 
     for (const t of tenants) {
       try {
-        const res = await rollForwardActiveRecurringSlots(t.id, { skipAuth: true })
+        const res = await rollForwardActiveRecurringSlotsInternal(t.id)
         if (res.success && res.generatedTotal > 0) {
           results.push({
             tenantId: t.id,

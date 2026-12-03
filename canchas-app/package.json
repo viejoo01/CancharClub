@@ -14,6 +14,9 @@
     "db:backup:task": "powershell -ExecutionPolicy Bypass -File scripts/register-weekly-backup-task.ps1",
     "db:restore": "powershell -ExecutionPolicy Bypass -File scripts/restore-supabase.ps1",
     "db:ping": "node scripts/keep-alive-ping.mjs",
+    "db:migrate": "node scripts/apply-all-supabase-migrations.mjs",
+    "verify:prod": "node scripts/verify-prod-readiness.mjs",
+    "test:e2e": "node e2e/run-e2e.mjs",
     "build:cloudflare": "opennextjs-cloudflare build",
     "preview:cloudflare": "opennextjs-cloudflare preview",
     "deploy:cloudflare": "opennextjs-cloudflare deploy"

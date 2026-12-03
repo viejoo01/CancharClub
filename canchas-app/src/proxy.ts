@@ -88,24 +88,43 @@ export async function proxy(request: NextRequest) {
     pathname.startsWith('/auth') ||
     pathname.startsWith('/onboarding') ||
     pathname.startsWith('/billing') ||
+    pathname.startsWith('/mis-reservas') ||
+    pathname.startsWith('/reserva') ||
+    pathname.startsWith('/partido') ||
+    pathname.startsWith('/app') ||
+    pathname.startsWith('/totem') ||
+    pathname === '/sw.js' ||
+    pathname === '/manifest.json' ||
     pathname.includes('/checkout') ||
     (pathname.startsWith('/api') && !pathname.startsWith('/api/availability') && !pathname.startsWith('/api/manifest'))
 
-  if (isPrivateOrAuthPath) {
-    response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0')
-    response.headers.set('Pragma', 'no-cache')
-    response.headers.set('Expires', '0')
-    response.headers.set('Surrogate-Control', 'no-store')
-  } else if (!pathname.startsWith('/_next')) {
-    // Rutas públicas (Landing, Clubes, Torneos, llms.txt): permitir caché en CDN Edge con revalidación suave
-    response.headers.set('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=600')
+  let rateLimitHeaders: { limit: string; remaining: string } | null = null
+
+  const applyResponseHeaders = (target: NextResponse) => {
+    if (isPrivateOrAuthPath) {
+      target.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0')
+      target.headers.set('Pragma', 'no-cache')
+      target.headers.set('Expires', '0')
+      target.headers.set('Surrogate-Control', 'no-store')
+    } else if (!pathname.startsWith('/_next')) {
+      // Rutas públicas (Landing, Clubes, Torneos, llms.txt): permitir caché en CDN Edge con revalidación suave
+      target.headers.set('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=600')
+    }
+
+    if (rateLimitHeaders) {
+      target.headers.set('X-RateLimit-Limit', rateLimitHeaders.limit)
+      target.headers.set('X-RateLimit-Remaining', rateLimitHeaders.remaining)
+    }
   }
+
+  applyResponseHeaders(response)
 
   // ─── RATE LIMITING (Protección contra ataques de fuerza bruta y spam) ───
   const isRateLimitedRoute = pathname.startsWith('/auth') || (pathname.startsWith('/api') && !pathname.startsWith('/api/webhooks'))
   if (isRateLimitedRoute) {
-    const ip = request.headers.get('x-forwarded-for')?.split(',')[0].trim() ||
-               request.headers.get('x-real-ip') ||
+    const ip = request.headers.get('cf-connecting-ip')?.trim() ||
+               request.headers.get('x-real-ip')?.trim() ||
+               request.headers.get('x-forwarded-for')?.split(',')[0].trim() ||
                '127.0.0.1'
     const limit = pathname.startsWith('/auth') ? 35 : 120
     const now = Date.now()
@@ -144,15 +163,20 @@ export async function proxy(request: NextRequest) {
       )
     }
 
-    response.headers.set('X-RateLimit-Limit', String(limit))
-    response.headers.set('X-RateLimit-Remaining', String(Math.max(0, limit - record.count)))
+    rateLimitHeaders = {
+      limit: String(limit),
+      remaining: String(Math.max(0, limit - record.count)),
+    }
+    applyResponseHeaders(response)
   }
 
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
   const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
 
-  const demoStatusOverride = request.nextUrl.searchParams.get('simulate_status') || 
-                             request.cookies.get('demo_subscription_status')?.value
+  const isProdEnv = process.env.NODE_ENV === 'production'
+  const demoStatusOverride = !isProdEnv
+    ? (request.nextUrl.searchParams.get('simulate_status') || request.cookies.get('demo_subscription_status')?.value)
+    : undefined
 
   // Permitir la página de inicio ('/') y todas las rutas públicas sin redirección
   const isPublicPath = pathname === '/' || PUBLIC_PATHS.some(p => pathname.startsWith(p))
@@ -196,6 +220,7 @@ export async function proxy(request: NextRequest) {
   )
 
   const { data: { user } } = await supabase.auth.getUser()
+  applyResponseHeaders(response)
 
   let profileData: {
     role?: string
@@ -230,6 +255,10 @@ export async function proxy(request: NextRequest) {
 
       profileData = profile
 
+      if (profileData?.role === 'CUSTOMER') {
+        return NextResponse.redirect(new URL('/mis-reservas', request.url))
+      }
+
       const isFromMpReturn = request.nextUrl.searchParams.get('subscription_active') === 'true' ||
                              request.nextUrl.searchParams.get('auto_debit_registered') === 'true' ||
                              request.nextUrl.searchParams.get('mp_card_connected') === 'true' ||
@@ -237,41 +266,38 @@ export async function proxy(request: NextRequest) {
                              request.nextUrl.searchParams.has('payment_id') ||
                              request.nextUrl.searchParams.has('collection_id')
 
-      if (isFromMpReturn && pathname.startsWith('/dashboard')) {
-        return response
-      }
+      const isPlanOrOnboardingReturn =
+        isFromMpReturn &&
+        (pathname.startsWith('/dashboard/plan') || pathname.startsWith('/onboarding/tarjeta'))
 
-      const isProdEnv = process.env.NODE_ENV === 'production'
       const isPendingActivation = request.cookies.get('new_club_pending_activation')?.value === 'true'
-      const cookieHasCard = request.cookies.get('demo_has_card')?.value === 'true'
-      const cookieCardLast4 = request.cookies.get('demo_card_last4')?.value
+      const cookieHasCard = !isProdEnv && request.cookies.get('demo_has_card')?.value === 'true'
+      const cookieCardLast4 = !isProdEnv ? request.cookies.get('demo_card_last4')?.value : undefined
 
       const requiresCardCheck = isProdEnv || isPendingActivation || (!cookieHasCard || !cookieCardLast4)
 
-      if (requiresCardCheck && profileData && (profileData.role === 'TENANT_ADMIN' || profileData.role === 'ADMIN')) {
+      if (!isPlanOrOnboardingReturn && requiresCardCheck && profileData && (profileData.role === 'TENANT_ADMIN' || profileData.role === 'ADMIN')) {
         const isExemptPath = pathname.startsWith('/dashboard/plan') || pathname.startsWith('/dashboard/soporte')
-        if (isExemptPath) {
-          return response
-        }
+        if (!isExemptPath) {
+          const rawTenants = profileData.tenants
+          const tenantData = Array.isArray(rawTenants) ? rawTenants[0] : rawTenants
+          let metaCardLinked = false
+          if (tenantData?.description) {
+            try {
+              const meta = JSON.parse(tenantData.description)
+              metaCardLinked = Boolean(meta.card_linked)
+            } catch {}
+          }
 
-        const rawTenants = profileData.tenants
-        const tenantData = Array.isArray(rawTenants) ? rawTenants[0] : rawTenants
-        let metaCardLinked = false
-        if (tenantData?.description) {
-          try {
-            const meta = JSON.parse(tenantData.description)
-            metaCardLinked = Boolean(meta.card_linked)
-          } catch {}
-        }
+          let isTrialActive = false
+          const trialEndsAt = tenantData?.trial_ends_at || (tenantData?.created_at ? new Date(new Date(tenantData.created_at).getTime() + 15 * 86400000).toISOString() : null)
+          if (trialEndsAt && new Date(trialEndsAt) > new Date()) {
+            isTrialActive = true
+          }
 
-        let isTrialActive = false
-        const trialEndsAt = tenantData?.trial_ends_at || (tenantData?.created_at ? new Date(new Date(tenantData.created_at).getTime() + 15 * 86400000).toISOString() : null)
-        if (trialEndsAt && new Date(trialEndsAt) > new Date()) {
-          isTrialActive = true
-        }
-
-        if (!metaCardLinked && !isTrialActive) {
-          return NextResponse.redirect(new URL('/onboarding/tarjeta', request.url))
+          if (!metaCardLinked && !isTrialActive) {
+            return NextResponse.redirect(new URL('/onboarding/tarjeta', request.url))
+          }
         }
       }
     }

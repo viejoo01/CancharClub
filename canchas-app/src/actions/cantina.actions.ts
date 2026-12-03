@@ -15,7 +15,8 @@ import {
   DEFAULT_CANTINA_SUPPLIERS,
   DEFAULT_CANTINA_CATEGORIES 
 } from '@/config/cantina-data'
-import { recordClubNotification } from './notifications.actions'
+import { recordClubNotification } from '@/lib/notifications/club-notifications.server'
+import { withTenantStockLock } from '@/lib/cantina/stock-lock.server'
 
 // Cache en memoria en el servidor (TTL 60s)
 const cantinaProductsCache = new Map<string, { data: CantinaProduct[]; timestamp: number }>()
@@ -23,45 +24,10 @@ const cantinaSuppliersCache = new Map<string, { data: CantinaSupplier[]; timesta
 const cantinaCategoriesCache = new Map<string, { data: CantinaCategory[]; timestamp: number }>()
 const CANTINA_CACHE_TTL_MS = 60000
 
-// Mutex secuencial por tenant para garantizar concurrencia atómica estricta en stock e inventario
-const tenantStockLocks = new Map<string, Promise<unknown>>()
-
-export async function withTenantStockLock<T>(tenantId: string, task: () => Promise<T>): Promise<T> {
-  const cleanId = tenantId.trim()
-  const previousLock = tenantStockLocks.get(cleanId) || Promise.resolve()
-
-  let releaseLock: () => void
-  const currentLock = new Promise<void>((resolve) => {
-    releaseLock = resolve
-  })
-
-  tenantStockLocks.set(cleanId, currentLock)
-
-  try {
-    await previousLock.catch(() => {})
-    return await task()
-  } finally {
-    releaseLock!()
-    if (tenantStockLocks.get(cleanId) === currentLock) {
-      tenantStockLocks.delete(cleanId)
-    }
-  }
-}
-
 export interface StockDelta {
   productId?: string
   name?: string
   delta: number
-}
-
-export async function invalidateCantinaCache(tenantId?: string) {
-  if (tenantId) {
-    cantinaProductsCache.delete(tenantId)
-    cantinaSuppliersCache.delete(tenantId)
-  } else {
-    cantinaProductsCache.clear()
-    cantinaSuppliersCache.clear()
-  }
 }
 
 export type { CantinaProduct, CantinaSupplier }
@@ -123,29 +89,73 @@ export async function createCourtOrder(
   payload: CreateOrderPayload
 ): Promise<{ success: boolean; order?: CourtOrder; error?: string }> {
   try {
+    if (!payload.tenant_id || !payload.tenant_id.trim()) {
+      return { success: false, error: 'Club no identificado' }
+    }
+    if (!Array.isArray(payload.items) || payload.items.length === 0) {
+      return { success: false, error: 'El pedido debe incluir al menos un producto' }
+    }
+
     const supabase = await createServiceClient()
+    const cleanTenantId = payload.tenant_id.trim()
+    const memberAuth = await assertTenantMember(cleanTenantId)
+    const isStaffMember = memberAuth.authorized
+
     const method = payload.payment_method || 'CASH'
-    const statusPayment = payload.payment_status || (method === 'TRANSFER' ? 'PAID' : 'PENDING')
-    
+    // Un cliente público nunca puede auto-declarar el pedido como PAID
+    const statusPayment: 'PENDING' | 'PAID' = isStaffMember
+      ? (payload.payment_status || (method === 'TRANSFER' ? 'PAID' : 'PENDING'))
+      : 'PENDING'
+
     // Sanitizar entradas
     const safeCustomerName = sanitizeText(payload.customer_name || 'Cliente', 60)
     const safeCourtName = sanitizeText(payload.court_name || 'Cancha', 40)
     const safeNotes = payload.notes ? sanitizeText(payload.notes, 200) : ''
-    const safeTotal = Math.max(0, Number(payload.total_ars) || 0)
+
+    let validatedItems = payload.items
+    let safeTotal = Math.max(0, Number(payload.total_ars) || 0)
+
+    if (!isStaffMember) {
+      const catalog = await fetchFreshCantinaProducts(cleanTenantId)
+      const catalogById = new Map(catalog.filter(p => p.is_active !== false).map(p => [p.id, p]))
+      const recomputedItems: typeof payload.items = []
+
+      for (const item of payload.items) {
+        const qty = Number(item.quantity)
+        if (!Number.isInteger(qty) || qty < 1 || qty > 50) {
+          return { success: false, error: 'Cantidad de producto inválida (debe ser entre 1 y 50).' }
+        }
+        const prod = catalogById.get(item.product_id)
+        if (!prod) {
+          return { success: false, error: 'Uno o más productos no pertenecen al catálogo activo del club.' }
+        }
+        const unitPrice = Math.max(0, Number(prod.price) || 0)
+        recomputedItems.push({
+          product_id: prod.id,
+          name: prod.name,
+          quantity: qty,
+          unit_price: unitPrice,
+          subtotal: unitPrice * qty,
+        })
+      }
+
+      validatedItems = recomputedItems
+      safeTotal = recomputedItems.reduce((sum, i) => sum + i.subtotal, 0)
+    }
 
     // Incluir tag en notas para compatibilidad retroactiva garantizada
     const paymentTag = `[PAGO: ${method}]`
-    const combinedNotes = safeNotes 
+    const combinedNotes = safeNotes
       ? (safeNotes.includes('[PAGO:') ? safeNotes : `${paymentTag} ${safeNotes}`)
       : paymentTag
 
     // Intentar insertar con columnas payment_method y payment_status
     const insertData: Record<string, unknown> = {
-      tenant_id:     payload.tenant_id,
+      tenant_id:     cleanTenantId,
       court_id:      payload.court_id ?? null,
       court_name:    safeCourtName,
       customer_name: safeCustomerName,
-      items:         payload.items,
+      items:         validatedItems,
       total_ars:     safeTotal,
       status:        'PENDING',
       payment_method: method,
@@ -165,12 +175,12 @@ export async function createCourtOrder(
       const nowIso = new Date().toISOString()
       const fallbackOrder: CourtOrder = {
         id: orderId,
-        tenant_id: payload.tenant_id,
+        tenant_id: cleanTenantId,
         court_id: payload.court_id ?? null,
-        court_name: payload.court_name,
-        customer_name: payload.customer_name,
-        items: payload.items,
-        total_ars: payload.total_ars,
+        court_name: safeCourtName,
+        customer_name: safeCustomerName,
+        items: validatedItems,
+        total_ars: safeTotal,
         status: 'PENDING',
         payment_method: method,
         payment_status: statusPayment,
@@ -180,7 +190,7 @@ export async function createCourtOrder(
       }
 
       const auditRes = await supabase.from('audit_log').insert({
-        tenant_id: payload.tenant_id,
+        tenant_id: cleanTenantId,
         action: 'COURT_ORDER',
         table_name: 'court_orders',
         record_id: orderId,
@@ -194,12 +204,12 @@ export async function createCourtOrder(
 
       // Descontar inventario automáticamente mediante delta atómico con mutex por club
       try {
-        const deltas = payload.items.map(i => ({
+        const deltas = validatedItems.map(i => ({
           productId: i.product_id,
           name: i.name,
           delta: -Math.abs(i.quantity),
         }))
-        await atomicModifyStock(payload.tenant_id, deltas)
+        await atomicModifyStock(cleanTenantId, deltas)
       } catch (stockErr) {
         console.warn('[createCourtOrder] Fallback atomic stock deduction notice:', stockErr)
       }
@@ -212,12 +222,12 @@ export async function createCourtOrder(
     // Si falla porque las columnas nuevas no están creadas en Postgres, fallback a campos estándar
     if (error && (error.message.includes('payment_method') || error.message.includes('column'))) {
       const fallbackData = {
-        tenant_id:     payload.tenant_id,
+        tenant_id:     cleanTenantId,
         court_id:      payload.court_id ?? null,
-        court_name:    payload.court_name,
-        customer_name: payload.customer_name,
-        items:         payload.items,
-        total_ars:     payload.total_ars,
+        court_name:    safeCourtName,
+        customer_name: safeCustomerName,
+        items:         validatedItems,
+        total_ars:     safeTotal,
         status:        'PENDING',
         notes:         combinedNotes,
       }
@@ -607,20 +617,46 @@ async function saveCantinaProductsDirect(
   const cleanId = cleanTenantId.trim()
   const supabase = await createServiceClient()
 
-  // 1. Sincronización relacional atómica en tabla products
+  // 1. Sincronización relacional segura en tabla products (aislada por tenant_id)
   try {
     if (products.length > 0) {
-      const rows = products.map(p => ({
-        id: p.id,
-        tenant_id: cleanId,
-        name: p.name,
-        category: p.category || 'BEBIDAS',
-        price_cents: Math.round((p.price || 0) * 100),
-        stock: Math.max(0, p.stock || 0),
-        is_active: p.is_active ?? true,
-        updated_at: new Date().toISOString()
-      }))
-      await supabase.from('products').upsert(rows, { onConflict: 'id' })
+      const productIds = products.map(p => p.id).filter(Boolean)
+      const { data: existingRows } = await supabase
+        .from('products')
+        .select('id, tenant_id')
+        .in('id', productIds)
+
+      const existingMap = new Map((existingRows || []).map(r => [r.id, r.tenant_id]))
+      const rowsToInsert: Array<Record<string, unknown>> = []
+
+      for (const p of products) {
+        const ownerTenant = existingMap.get(p.id)
+        const baseFields = {
+          name: p.name,
+          category: p.category || 'BEBIDAS',
+          price_cents: Math.round((p.price || 0) * 100),
+          stock: Math.max(0, p.stock || 0),
+          is_active: p.is_active ?? true,
+          updated_at: new Date().toISOString(),
+        }
+        if (ownerTenant === cleanId) {
+          await supabase
+            .from('products')
+            .update(baseFields)
+            .eq('id', p.id)
+            .eq('tenant_id', cleanId)
+        } else if (!ownerTenant) {
+          rowsToInsert.push({
+            id: p.id,
+            tenant_id: cleanId,
+            ...baseFields,
+          })
+        }
+      }
+
+      if (rowsToInsert.length > 0) {
+        await supabase.from('products').insert(rowsToInsert)
+      }
     }
   } catch (err) {
     console.warn('[saveCantinaProductsDirect] Error en tabla products:', err)
@@ -661,7 +697,7 @@ async function saveCantinaProductsDirect(
   revalidatePath('/dashboard/cantina')
 }
 
-export async function atomicModifyStock(
+async function atomicModifyStock(
   tenantId: string,
   deltas: StockDelta[]
 ): Promise<{ success: boolean; products: CantinaProduct[]; error?: string }> {
@@ -795,13 +831,13 @@ export async function updateProductStock(
     const cleanTenantId = tenantId.trim()
     if (!cleanTenantId) return { success: false, products: [], error: 'Tenant inválido' }
 
-    if (isDelta) {
-      return await atomicModifyStock(cleanTenantId, [{ productId, delta: amount }])
-    }
-
-    const auth = await assertTenantMember(tenantId)
+    const auth = await assertTenantMember(cleanTenantId)
     if (!auth.authorized) {
       return { success: false, products: [], error: auth.error || 'Sin permisos sobre este club' }
+    }
+
+    if (isDelta) {
+      return await atomicModifyStock(cleanTenantId, [{ productId, delta: amount }])
     }
 
     return await withTenantStockLock(cleanTenantId, async () => {
@@ -876,21 +912,36 @@ export async function saveSingleProduct(
         updated = [product, ...currentProducts]
       }
 
-      // Upsert directo en la tabla relacional
+      // Guardar en la tabla relacional asegurando aislamiento por tenant_id
       const supabase = await createServiceClient()
       try {
-        await supabase.from('products').upsert({
-          id: sanitizedProduct.id,
-          tenant_id: cleanTenantId,
-          name: sanitizedProduct.name,
-          category: sanitizedProduct.category || 'BEBIDAS',
-          price_cents: Math.round(sanitizedProduct.price * 100),
-          stock: Math.max(0, sanitizedProduct.stock || 0),
-          is_active: sanitizedProduct.is_active ?? true,
-          updated_at: new Date().toISOString()
-        }, { onConflict: 'id' })
+        if (existingIndex >= 0) {
+          await supabase
+            .from('products')
+            .update({
+              name: sanitizedProduct.name,
+              category: sanitizedProduct.category || 'BEBIDAS',
+              price_cents: Math.round(sanitizedProduct.price * 100),
+              stock: Math.max(0, sanitizedProduct.stock || 0),
+              is_active: sanitizedProduct.is_active ?? true,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', sanitizedProduct.id)
+            .eq('tenant_id', cleanTenantId)
+        } else {
+          await supabase.from('products').insert({
+            id: sanitizedProduct.id,
+            tenant_id: cleanTenantId,
+            name: sanitizedProduct.name,
+            category: sanitizedProduct.category || 'BEBIDAS',
+            price_cents: Math.round(sanitizedProduct.price * 100),
+            stock: Math.max(0, sanitizedProduct.stock || 0),
+            is_active: sanitizedProduct.is_active ?? true,
+            updated_at: new Date().toISOString(),
+          })
+        }
       } catch (upsertErr) {
-        console.warn('[saveSingleProduct] Database products upsert warning:', upsertErr)
+        console.warn('[saveSingleProduct] Database products write warning:', upsertErr)
       }
 
       await saveCantinaProductsDirect(cleanTenantId, updated)

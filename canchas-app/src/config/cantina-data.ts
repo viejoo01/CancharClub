@@ -18,7 +18,9 @@ export interface CantinaProduct {
   name: string
   category: string
   price: number
+  cost?: number
   stock: number
+  min_stock_alert?: number
   emoji?: string
   is_active?: boolean
 }

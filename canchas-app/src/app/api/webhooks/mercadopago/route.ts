@@ -19,7 +19,8 @@ import { releaseBookingLock } from '@/lib/redis'
 import { sendBookingConfirmationToPlayer, sendNewBookingAlertToClub } from '@/lib/notifications/email.service'
 import { sendAutomatedBookingConfirmationInternal } from '@/lib/whatsapp-bot-internal.server'
 import { recordClubNotification } from '@/lib/notifications/club-notifications.server'
-import { invalidateCalendarBookingsCache } from '@/lib/cache/server-caches.server'
+import { invalidateCalendarBookingsCache, invalidateDailyCashReportCache } from '@/lib/cache/server-caches.server'
+import { getArgentinaTodayIso } from '@/lib/utils'
 import type {
   MercadoPagoWebhookNotification,
   MercadoPagoPayment,
@@ -420,7 +421,8 @@ export async function POST(request: NextRequest) {
   const isBookingExplicit = Boolean(
     externalRef?.startsWith('cancharclub_booking_') || 
     externalRef?.startsWith('booking_') ||
-    externalRef?.startsWith('tournament_team_')
+    externalRef?.startsWith('tournament_team_') ||
+    externalRef?.startsWith('split_')
   )
 
   if (payerEmail && !isBookingExplicit) {
@@ -512,30 +514,176 @@ export async function POST(request: NextRequest) {
     }
   }
 
+  // Si el pago corresponde a una cuota individual de partido dividido (Split Payment MP)
+  if (externalRef?.startsWith('split_')) {
+    const splitParts = externalRef.split('_')
+    const splitBookingId = splitParts[1] || ''
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(splitBookingId)
+
+    if (!isUuid) {
+      return NextResponse.json({ received: true, split_payment: true, warning: 'invalid_booking_id' })
+    }
+
+    if (payment.status !== 'approved' || payment.status_detail !== 'accredited') {
+      return NextResponse.json({
+        received: true,
+        split_payment: true,
+        booking_id: splitBookingId,
+        status: payment.status,
+      })
+    }
+
+    const paymentIdStr = String(payment.id)
+    const { data: existingSplitPay } = await supabase
+      .from('booking_payments')
+      .select('id')
+      .eq('mp_payment_id', paymentIdStr)
+      .maybeSingle()
+
+    if (existingSplitPay) {
+      return NextResponse.json({ received: true, split_payment: true, idempotent: true })
+    }
+
+    const { data: booking } = await supabase
+      .from('bookings')
+      .select('id, tenant_id, price_total_cents, deposit_cents, staff_notes, status')
+      .eq('id', splitBookingId)
+      .maybeSingle()
+
+    if (!booking) {
+      return NextResponse.json({ received: true, split_payment: true, warning: 'booking_not_found' })
+    }
+
+    const meta = (payment as unknown as {
+      metadata?: { split_player_name?: string; split_player_phone?: string }
+    }).metadata
+    const playerName = (meta?.split_player_name || 'Jugador Invitado').trim()
+    const playerPhone = (meta?.split_player_phone || 'Sin tel').trim()
+    const paidArs = Number(payment.transaction_amount) || 0
+    const paidCents = Math.round(paidArs * 100)
+    const nowIso = payment.date_approved || new Date().toISOString()
+
+    await supabase.from('booking_payments').insert({
+      tenant_id: booking.tenant_id,
+      booking_id: booking.id,
+      amount_ars: paidArs,
+      amount_cents: paidCents,
+      payment_method: 'MERCADO_PAGO',
+      payment_type: 'BALANCE',
+      mp_payment_id: paymentIdStr,
+      mp_status: payment.status,
+      payment_date: getArgentinaTodayIso(),
+      registered_at: nowIso,
+      notes: `Split payment MP - Jugador: ${playerName} (${playerPhone})`,
+    })
+
+    const { data: allBookingPayments } = await supabase
+      .from('booking_payments')
+      .select('amount_cents')
+      .eq('booking_id', booking.id)
+      .eq('tenant_id', booking.tenant_id)
+
+    const totalAccreditedCents = (allBookingPayments || []).reduce(
+      (sum, row) => sum + (Number(row.amount_cents) || 0),
+      0
+    )
+    const totalCents = Number(booking.price_total_cents) || 0
+    const remainingCents = Math.max(0, totalCents - totalAccreditedCents)
+    const updatedNotes = `${booking.staff_notes || ''}\n[Pago Amigo MP]: ${playerName} $${paidArs} (MERCADOPAGO)`.trim()
+
+    await supabase
+      .from('bookings')
+      .update({
+        balance_due: Math.round((remainingCents / 100) * 100) / 100,
+        balance_paid_at: remainingCents === 0 ? nowIso : undefined,
+        status: booking.status === 'pending_deposit' ? 'confirmed' : booking.status,
+        staff_notes: updatedNotes,
+        updated_at: nowIso,
+      })
+      .eq('id', booking.id)
+
+    void invalidateCalendarBookingsCache(booking.tenant_id)
+    void invalidateDailyCashReportCache(booking.tenant_id)
+    recordClubNotification({
+      tenantId: booking.tenant_id,
+      type: 'PAYMENT_RECEIVED',
+      category: 'PAYMENTS',
+      title: 'Cuota de Partido Abonada (Split MP)',
+      message: `${playerName} abonó $${paidArs.toLocaleString('es-AR')} por Mercado Pago.`,
+      metadata: {
+        booking_id: booking.id,
+        payment_id: paymentIdStr,
+        amount_ars: paidArs,
+      },
+    }).catch(() => {})
+
+    return NextResponse.json({
+      received: true,
+      split_payment: true,
+      booking_id: booking.id,
+      amount_ars: paidArs,
+    })
+  }
+
   // Si el pago corresponde a una inscripción a torneo
   if (externalRef?.startsWith('tournament_team_')) {
     const teamId = externalRef.replace('tournament_team_', '').trim()
     console.log(`[MP Webhook] Pago de inscripción a torneo detectado para team_id: ${teamId}`)
 
-    if (payment.status === 'approved') {
+    if (payment.status === 'approved' && payment.status_detail === 'accredited') {
+      const paymentIdStr = String(payment.id)
+      const paidArs = Number(payment.transaction_amount) || 0
+      const nowIso = payment.date_approved || new Date().toISOString()
+
       const { data: updatedTeam } = await supabase
         .from('tournament_teams')
         .update({
           payment_status: 'PAID',
-          mp_payment_id: String(payment.id),
-          amount_paid_ars: Number(payment.transaction_amount) || 0,
+          mp_payment_id: paymentIdStr,
+          amount_paid_ars: paidArs,
         })
         .eq('id', teamId)
-        .select('id, name, phone, player_1, category:tournament_categories(tournament_id, tournament:tournaments(name, tenant:tenants(name)))')
+        .select('id, name, phone, player_1, category:tournament_categories(tournament_id, tournament:tournaments(id, name, tenant_id, tenant:tenants(name)))')
         .maybeSingle()
 
       if (updatedTeam) {
         const catObj = updatedTeam.category as unknown as {
           tournament_id?: string
-          tournament?: { name?: string; tenant?: { name?: string } }
+          tournament?: { id?: string; name?: string; tenant_id?: string; tenant?: { name?: string } }
         } | null
         const tourName = catObj?.tournament?.name || 'Torneo'
+        const tourTenantId = catObj?.tournament?.tenant_id
         const clubName = catObj?.tournament?.tenant?.name || 'CancharClub'
+
+        // Contabilidad integrada Torneos -> Caja Diaria (booking_payments con idempotencia por mp_payment_id)
+        if (tourTenantId && paidArs > 0) {
+          try {
+            const { data: existingPay } = await supabase
+              .from('booking_payments')
+              .select('id')
+              .eq('mp_payment_id', paymentIdStr)
+              .maybeSingle()
+
+            if (!existingPay) {
+              await supabase.from('booking_payments').insert({
+                tenant_id: tourTenantId,
+                booking_id: null,
+                amount_ars: paidArs,
+                amount_cents: Math.round(paidArs * 100),
+                payment_method: 'MERCADO_PAGO',
+                payment_type: 'BALANCE',
+                mp_payment_id: paymentIdStr,
+                mp_status: payment.status,
+                payment_date: getArgentinaTodayIso(),
+                registered_at: nowIso,
+                notes: `Inscripción Torneo "${tourName}" - Equipo: ${updatedTeam.name}`,
+              })
+            }
+            void invalidateDailyCashReportCache(tourTenantId)
+          } catch (cashErr) {
+            console.warn('[Tournament MP Webhook] Error registrando ingreso en Caja Diaria:', cashErr)
+          }
+        }
 
         if (updatedTeam.phone) {
           const confirmMsg = `¡Pago confirmado con éxito! 🏆 ${updatedTeam.player_1}, el pago de inscripción del equipo "${updatedTeam.name}" para el torneo *${tourName}* en *${clubName}* fue acreditado correctamente. ¡Están 100% confirmados en el cuadro!`

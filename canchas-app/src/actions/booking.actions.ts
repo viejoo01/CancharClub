@@ -45,6 +45,10 @@ import { resolveOfficialSlotPrice } from '@/lib/booking-pricing.server'
 import { getOrRefreshTenantMpToken, refreshTenantMpToken } from '@/lib/mercadopago/oauth.server'
 import { decryptSecretToken } from '@/lib/crypto/token-cipher.server'
 import { checkRateLimit, getClientIpFromHeaders } from '@/lib/rate-limiter'
+import {
+  evaluatePromoCouponInternal,
+  consumePromoCouponUsageInternal,
+} from '@/lib/coupons.server'
 
 function isValidUuid(id?: string | null): boolean {
   return Boolean(id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))
@@ -331,6 +335,39 @@ export async function initiateOnlineCheckout(
       }
     }
 
+    // 2.2.05 Validación y descuento oficial de cupón promocional en servidor
+    let appliedCouponNote = ''
+    let consumedCouponId: string | null = null
+    if (payload.coupon_code?.trim()) {
+      const couponRes = await evaluatePromoCouponInternal({
+        tenantId: effectiveTenantId,
+        code: payload.coupon_code,
+        totalAmountArs: finalTotalArs,
+      })
+
+      if (!couponRes.valid) {
+        await releaseBookingLock(lockKey, bookingId)
+        return {
+          success: false,
+          error: couponRes.error || 'El cupón promocional ingresado no es válido.',
+          error_code: 'INVALID_COUPON',
+        }
+      }
+
+      if (couponRes.discountArs > 0) {
+        const originalTotal = finalTotalArs
+        finalTotalArs = couponRes.finalAmountArs
+        if (originalTotal > 0) {
+          const depositRatio = officialDepositArs / originalTotal
+          officialDepositArs = Math.min(finalTotalArs, Math.round(finalTotalArs * depositRatio))
+        } else {
+          officialDepositArs = Math.min(officialDepositArs, finalTotalArs)
+        }
+        appliedCouponNote = ` [Cupón: ${couponRes.couponCode} -$${couponRes.discountArs}]`
+        consumedCouponId = couponRes.couponId || null
+      }
+    }
+
     // 2.2.1 Validación y débito atómico previo de saldo de billetera virtual (customer_credits)
     // Blindaje contra free-booking bypass: el saldo DEBE debitarse exitosamente ANTES de insertar la reserva.
     const walletRequestedArs = Math.max(0, Number(payload.wallet_applied_ars) || 0)
@@ -419,7 +456,7 @@ export async function initiateOnlineCheckout(
     const paymentLabel = payload.payment_method === 'MERCADOPAGO' ? 'Mercado Pago' : 'Transferencia'
     const customerNotesPart = payload.customer_notes?.trim() ? ` - ${payload.customer_notes.trim()}` : ''
     const walletNotePart = walletActuallyAppliedArs > 0 ? ` [Billetera: -$${walletActuallyAppliedArs}]` : ''
-    const noteText = `Reserva Online 24hs - Seña: $${finalDepositArs} (${paymentLabel})${walletNotePart}${customerNotesPart}`
+    const noteText = `Reserva Online 24hs - Seña: $${finalDepositArs} (${paymentLabel})${appliedCouponNote}${walletNotePart}${customerNotesPart}`
 
     let dbInsertSuccess = false
     let hasRolledBack = false
@@ -532,6 +569,10 @@ export async function initiateOnlineCheckout(
       }
     }
     dbInsertSuccess = true
+
+    if (dbInsertSuccess && consumedCouponId) {
+      await consumePromoCouponUsageInternal(effectiveTenantId, consumedCouponId)
+    }
 
     if (dbInsertSuccess && payload.claim_id && isWaitlistClaimValid) {
       await markWaitlistAsClaimed(payload.claim_id)
@@ -2782,6 +2823,166 @@ export async function recordPlayerSplitPayment(payload: {
   } catch (err) {
     console.error('[recordPlayerSplitPayment] Error:', err)
     return { success: false, error: 'Error al registrar el pago del amigo' }
+  }
+}
+
+/**
+ * Genera una preferencia real de Mercado Pago para abonar una cuota individual de partido dividido (Split Payment).
+ * Acreditado 100% directamente en la cuenta de Mercado Pago del club y confirmado vía webhook oficial.
+ */
+export async function createSplitPaymentPreferenceAction(payload: {
+  bookingId: string
+  playerName: string
+  playerPhone?: string
+  amountArs: number
+}): Promise<{
+  success: boolean
+  initPoint?: string
+  preferenceId?: string
+  error?: string
+}> {
+  try {
+    const ip = await getClientIpFromHeaders()
+    const rateCheck = await checkRateLimit(`ip:${ip}:action:split_mp`, 20, 60)
+    if (!rateCheck.success) {
+      return {
+        success: false,
+        error: 'Demasiados intentos de pago. Por favor aguardá un minuto e intentá nuevamente.',
+      }
+    }
+
+    const bookingId = (payload.bookingId || '').trim()
+    const cleanName = (payload.playerName || '').trim()
+    const cleanPhone = (payload.playerPhone || '').trim()
+    const requestedAmount = Math.round(Number(payload.amountArs) || 0)
+
+    if (!isValidUuid(bookingId)) {
+      return { success: false, error: 'Identificador de reserva inválido.' }
+    }
+    if (cleanName.length < 2) {
+      return { success: false, error: 'Ingresá tu nombre y apellido (mínimo 2 caracteres).' }
+    }
+    if (requestedAmount < 15) {
+      return { success: false, error: 'El monto mínimo por cuota para Mercado Pago es de $15 ARS.' }
+    }
+
+    const supabase = await createServiceClient()
+    const { data: booking } = await supabase
+      .from('bookings')
+      .select('id, tenant_id, price_total_cents, deposit_cents, status, courts(name)')
+      .eq('id', bookingId)
+      .maybeSingle()
+
+    if (!booking) {
+      return { success: false, error: 'Reserva no encontrada.' }
+    }
+    if (String(booking.status || '').toLowerCase().includes('cancel')) {
+      return { success: false, error: 'Esta reserva fue cancelada y no admite más pagos.' }
+    }
+
+    const { data: payments } = await supabase
+      .from('booking_payments')
+      .select('amount_cents')
+      .eq('booking_id', booking.id)
+      .eq('tenant_id', booking.tenant_id)
+
+    let totalPaidCents = (payments || []).reduce(
+      (sum, row) => sum + (Number(row.amount_cents) || 0),
+      0
+    )
+    if (
+      totalPaidCents === 0 &&
+      !['pending_deposit', 'pending_lock', 'pending'].includes(String(booking.status || '').toLowerCase())
+    ) {
+      totalPaidCents = Number(booking.deposit_cents) || 0
+    }
+
+    const totalCents = Number(booking.price_total_cents) || 0
+    const pendingCents = Math.max(0, totalCents - totalPaidCents)
+    const pendingArs = pendingCents / 100
+
+    if (pendingArs <= 0) {
+      return { success: false, error: 'El partido ya se encuentra 100% saldado.' }
+    }
+
+    const chargeArs = Math.max(15, Math.min(requestedAmount, Math.ceil(pendingArs)))
+
+    const { data: tenant } = await supabase
+      .from('tenants')
+      .select('id, name, mp_access_token')
+      .eq('id', booking.tenant_id)
+      .maybeSingle()
+
+    let mpToken = await getOrRefreshTenantMpToken(booking.tenant_id)
+    if (!mpToken) {
+      mpToken = decryptSecretToken(tenant?.mp_access_token)
+    }
+
+    if (!mpToken || (process.env.NODE_ENV === 'production' && mpToken.startsWith('TEST-0000000000000000'))) {
+      return {
+        success: false,
+        error: 'Este club aún no tiene conectada su cuenta de Mercado Pago para cuotas individuales. Podés abonar por Transferencia.',
+      }
+    }
+
+    const shareId = crypto.randomUUID().slice(0, 8)
+    const courtObj = Array.isArray(booking.courts) ? booking.courts[0] : booking.courts
+    const courtName = (courtObj as { name?: string } | null)?.name || 'Cancha'
+    const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://www.cancharclub.com.ar'
+
+    const mpConfig = new MercadoPagoConfig({ accessToken: mpToken })
+    const preferenceClient = new Preference(mpConfig)
+
+    const preference = await preferenceClient.create({
+      body: {
+        items: [
+          {
+            id: booking.id,
+            title: `Cuota partido ${courtName} - ${cleanName}`.slice(0, 250),
+            quantity: 1,
+            unit_price: chargeArs,
+            currency_id: 'ARS',
+          },
+        ],
+        external_reference: `split_${booking.id}_${shareId}`,
+        metadata: {
+          split_player_name: cleanName,
+          split_player_phone: cleanPhone || 'Sin tel',
+          booking_id: booking.id,
+          tenant_id: booking.tenant_id,
+        },
+        back_urls: {
+          success: `${appUrl}/partido/${booking.id}?paid=1`,
+          failure: `${appUrl}/partido/${booking.id}?paid=0`,
+          pending: `${appUrl}/partido/${booking.id}?paid=pending`,
+        },
+        auto_return: 'approved',
+        notification_url: `${appUrl}/api/webhooks/mercadopago?tenant_id=${encodeURIComponent(
+          booking.tenant_id
+        )}&booking_id=${encodeURIComponent(booking.id)}`,
+        statement_descriptor: 'CANCHAR CUOTA',
+      },
+    })
+
+    const initPoint = preference.init_point || preference.sandbox_init_point
+    if (!initPoint) {
+      return {
+        success: false,
+        error: 'Mercado Pago no devolvió un enlace de pago válido.',
+      }
+    }
+
+    return {
+      success: true,
+      preferenceId: preference.id,
+      initPoint,
+    }
+  } catch (err) {
+    console.error('[createSplitPaymentPreferenceAction] Error:', err)
+    return {
+      success: false,
+      error: 'No se pudo generar el enlace de pago en Mercado Pago. Intentá nuevamente o usá Transferencia.',
+    }
   }
 }
 

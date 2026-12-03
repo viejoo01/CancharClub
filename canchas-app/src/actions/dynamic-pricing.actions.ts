@@ -130,6 +130,23 @@ export async function saveDynamicPricingSettings(
   }
 }
 
+function extractArgentinaStartHour(bookedAtRange: string | null | undefined): number | null {
+  if (!bookedAtRange || typeof bookedAtRange !== 'string') return null
+  const match = bookedAtRange.match(/\["?([^",]+)"?,/)
+  if (!match?.[1]) return null
+  const rawIso = match[1].replace(' ', 'T').replace(/\+00$/, 'Z')
+  const dt = new Date(rawIso)
+  if (isNaN(dt.getTime())) return null
+
+  const hourStr = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Argentina/Buenos_Aires',
+    hour: '2-digit',
+    hour12: false,
+  }).format(dt)
+  const hour = parseInt(hourStr, 10)
+  return isNaN(hour) ? null : hour % 24
+}
+
 export async function getOccupancyInsights(tenantIdParam?: string): Promise<OccupancyInsight[]> {
   try {
     const targetTenantId = await resolveEffectiveTenantId(tenantIdParam)
@@ -139,49 +156,147 @@ export async function getOccupancyInsights(tenantIdParam?: string): Promise<Occu
     if (!auth.authorized) return []
 
     const supabase = await createServiceClient()
-    const { data: bookings } = await supabase
-      .from('bookings')
-      .select('id, booked_at, status')
-      .eq('tenant_id', targetTenantId)
-      .limit(200)
+    const twentyEightDaysAgoIso = new Date(Date.now() - 28 * 86_400_000).toISOString()
 
-    const total = bookings?.length || 0
+    const [{ count: activeCourtsRaw }, { data: bookings }] = await Promise.all([
+      supabase
+        .from('courts')
+        .select('id', { count: 'exact', head: true })
+        .eq('tenant_id', targetTenantId)
+        .eq('is_active', true),
+      supabase
+        .from('bookings')
+        .select('id, booked_at, price_total_cents, status')
+        .eq('tenant_id', targetTenantId)
+        .neq('status', 'cancelled')
+        .gte('created_at', twentyEightDaysAgoIso)
+        .limit(2000),
+    ])
 
-    // Si hay pocas reservas en base de datos real, generamos insights estadísticos calculados para el predio
-    return [
+    const activeCourts = Math.max(1, activeCourtsRaw || 1)
+    const rows = bookings || []
+    const totalBookings = rows.length
+
+    const bands: Array<{
+      key: 'morning' | 'valley' | 'prime' | 'late'
+      label: string
+      slotsPerDay: number
+      match: (h: number) => boolean
+    }> = [
       {
-        timeSlot: 'Mañana (08:00 - 12:00)',
-        occupancyRate: total > 20 ? 35 : 30,
-        avgBookingsPerWeek: 12,
-        recommendationType: 'DISCOUNT_PROMO',
-        suggestedAction: 'Aplicar tarifa promo matutina (-20%) para jubilados, estudiantes y torneos escolares.',
-        estimatedRevenueImpact: '+$140.000 / mes',
+        key: 'morning',
+        label: 'Mañana (08:00 - 12:00)',
+        slotsPerDay: 4,
+        match: (h) => h >= 7 && h < 12,
       },
       {
-        timeSlot: 'Siesta / Valle (12:00 - 17:00)',
-        occupancyRate: total > 20 ? 22 : 20,
-        avgBookingsPerWeek: 8,
-        recommendationType: 'DISCOUNT_PROMO',
-        suggestedAction: 'Activar Happy Hour con 25% OFF. Llena canchas ociosas en las horas de menor concurrencia.',
-        estimatedRevenueImpact: '+$210.000 / mes',
+        key: 'valley',
+        label: 'Siesta / Valle (12:00 - 17:00)',
+        slotsPerDay: 5,
+        match: (h) => h >= 12 && h < 18,
       },
       {
-        timeSlot: 'Prime Nocturno (18:00 - 23:00)',
-        occupancyRate: total > 20 ? 94 : 92,
-        avgBookingsPerWeek: 45,
-        recommendationType: 'INCREASE_PRICE',
-        suggestedAction: 'Demanda saturada. Podés aplicar recargo del 10% a 15% o exigir 70% de seña para reducir no-shows.',
-        estimatedRevenueImpact: '+$380.000 / mes',
+        key: 'prime',
+        label: 'Prime Nocturno (18:00 - 23:00)',
+        slotsPerDay: 5,
+        match: (h) => h >= 18 && h < 23,
       },
       {
-        timeSlot: 'Trasnoche (23:00 - 01:00)',
-        occupancyRate: total > 20 ? 55 : 50,
-        avgBookingsPerWeek: 18,
+        key: 'late',
+        label: 'Trasnoche (23:00 - 01:00)',
+        slotsPerDay: 2,
+        match: (h) => h >= 23 || h < 2,
+      },
+    ]
+
+    const counts: Record<string, { count: number; revenueCents: number }> = {
+      morning: { count: 0, revenueCents: 0 },
+      valley: { count: 0, revenueCents: 0 },
+      prime: { count: 0, revenueCents: 0 },
+      late: { count: 0, revenueCents: 0 },
+    }
+
+    let globalRevenueCents = 0
+    for (const b of rows) {
+      const hour = extractArgentinaStartHour(b.booked_at as string | null)
+      const priceCents = Number(b.price_total_cents) || 0
+      globalRevenueCents += priceCents
+      if (hour === null) continue
+
+      const band = bands.find((item) => item.match(hour))
+      if (band) {
+        counts[band.key].count += 1
+        counts[band.key].revenueCents += priceCents
+      }
+    }
+
+    const globalAvgTicketArs =
+      totalBookings > 0 && globalRevenueCents > 0
+        ? Math.round(globalRevenueCents / totalBookings / 100)
+        : 25000
+
+    return bands.map((band) => {
+      const bucket = counts[band.key]
+      const capacity = activeCourts * band.slotsPerDay * 28
+      const occupancyRate = capacity > 0 ? Math.min(100, Math.round((bucket.count / capacity) * 100)) : 0
+      const avgBookingsPerWeek = Math.round((bucket.count / 4) * 10) / 10
+      const bandTicketArs =
+        bucket.count > 0 && bucket.revenueCents > 0
+          ? Math.round(bucket.revenueCents / bucket.count / 100)
+          : globalAvgTicketArs
+
+      if (totalBookings < 5) {
+        return {
+          timeSlot: band.label,
+          occupancyRate,
+          avgBookingsPerWeek,
+          recommendationType: 'OPTIMAL',
+          suggestedAction:
+            totalBookings === 0
+              ? 'Todavía no hay reservas registradas en los últimos 28 días para recomendar ajustes de tarifa.'
+              : `Historial inicial (${totalBookings} reservas). Seguí operando para habilitar recomendaciones automáticas.`,
+          estimatedRevenueImpact: 'Sin historial suficiente',
+        }
+      }
+
+      if (occupancyRate >= 80) {
+        const monthlyRevenueBand = bucket.count * bandTicketArs
+        const extraImpact = Math.round(monthlyRevenueBand * 0.12)
+        return {
+          timeSlot: band.label,
+          occupancyRate,
+          avgBookingsPerWeek,
+          recommendationType: 'INCREASE_PRICE',
+          suggestedAction:
+            'Demanda alta sostenida. Podés aplicar recargo del 10% al 15% en hora pico o exigir mayor porcentaje de seña.',
+          estimatedRevenueImpact: extraImpact > 0 ? `+$${extraImpact.toLocaleString('es-AR')} / mes` : 'Estable',
+        }
+      }
+
+      if (occupancyRate < 35) {
+        const idleSlots = Math.max(0, capacity - bucket.count)
+        const recoverableSlots = Math.round(idleSlots * 0.15)
+        const extraImpact = Math.round(recoverableSlots * bandTicketArs * 0.8)
+        return {
+          timeSlot: band.label,
+          occupancyRate,
+          avgBookingsPerWeek,
+          recommendationType: 'DISCOUNT_PROMO',
+          suggestedAction:
+            'Franja con baja ocupación. Activá Happy Hour (-20%) o cupones promocionales para captar turnos ociosos.',
+          estimatedRevenueImpact: extraImpact > 0 ? `+$${extraImpact.toLocaleString('es-AR')} / mes` : 'Potencial de crecimiento',
+        }
+      }
+
+      return {
+        timeSlot: band.label,
+        occupancyRate,
+        avgBookingsPerWeek,
         recommendationType: 'OPTIMAL',
-        suggestedAction: 'Ocupación equilibrada para tercer tiempo y partidos de verano.',
+        suggestedAction: 'Ocupación saludable y equilibrada respecto a la capacidad instalada de tus canchas.',
         estimatedRevenueImpact: 'Estable',
       }
-    ]
+    })
   } catch {
     return []
   }

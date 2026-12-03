@@ -475,47 +475,106 @@ export interface CantinaStats {
   totalOrders: number
   avgTicket: number
   topProducts: { name: string; quantity: number; revenue: number }[]
+  estimatedCostArs: number
+  grossMarginArs: number
+  grossMarginPct: number
+  lowStockCount: number
+  lowStockProducts: { id: string; name: string; stock: number; minStockAlert: number }[]
 }
 
 export async function getCantinaStats(tenantId: string): Promise<CantinaStats> {
+  const emptyStats: CantinaStats = {
+    totalRevenue: 0,
+    totalOrders: 0,
+    avgTicket: 0,
+    topProducts: [],
+    estimatedCostArs: 0,
+    grossMarginArs: 0,
+    grossMarginPct: 0,
+    lowStockCount: 0,
+    lowStockProducts: [],
+  }
+
   try {
     const auth = await assertTenantMember(tenantId)
     if (!auth.authorized) {
-      return { totalRevenue: 0, totalOrders: 0, avgTicket: 0, topProducts: [] }
+      return emptyStats
     }
 
     const supabase = await createServiceClient()
     const thirtyDaysAgo = new Date(Date.now() - 30 * 86400000).toISOString()
 
-    const { data } = await supabase
-      .from('court_orders')
-      .select('total_ars, items')
-      .eq('tenant_id', tenantId)
-      .gte('created_at', thirtyDaysAgo)
-      .eq('status', 'DELIVERED')
+    const [{ data }, products] = await Promise.all([
+      supabase
+        .from('court_orders')
+        .select('total_ars, items')
+        .eq('tenant_id', tenantId)
+        .gte('created_at', thirtyDaysAgo)
+        .eq('status', 'DELIVERED'),
+      fetchFreshCantinaProducts(tenantId),
+    ])
+
+    const productCostById = new Map<string, number>()
+    const productCostByName = new Map<string, number>()
+    const lowStockProducts: { id: string; name: string; stock: number; minStockAlert: number }[] = []
+
+    for (const p of products) {
+      const unitCost = Math.max(0, Number(p.cost) || 0)
+      productCostById.set(p.id, unitCost)
+      productCostByName.set(p.name.trim().toLowerCase(), unitCost)
+      const threshold = Math.max(0, Number(p.min_stock_alert ?? 5))
+      if (p.is_active !== false && (Number(p.stock) || 0) <= threshold) {
+        lowStockProducts.push({
+          id: p.id,
+          name: p.name,
+          stock: Math.max(0, Number(p.stock) || 0),
+          minStockAlert: threshold,
+        })
+      }
+    }
 
     const orders = (data ?? []) as { total_ars: number; items: OrderItem[] }[]
     const totalRevenue = orders.reduce((s, o) => s + (o.total_ars ?? 0), 0)
     const totalOrders  = orders.length
     const avgTicket    = totalOrders > 0 ? Math.round(totalRevenue / totalOrders) : 0
 
-    // Agrupar por producto
+    // Agrupar por producto y calcular costo estimado para márgenes reales
     const productMap: Record<string, { quantity: number; revenue: number }> = {}
+    let estimatedCostArs = 0
     for (const order of orders) {
       for (const item of order.items ?? []) {
         if (!productMap[item.name]) productMap[item.name] = { quantity: 0, revenue: 0 }
         productMap[item.name].quantity += item.quantity
         productMap[item.name].revenue  += item.subtotal
+        const unitCost =
+          (item.product_id ? productCostById.get(item.product_id) : undefined) ??
+          productCostByName.get((item.name || '').trim().toLowerCase()) ??
+          0
+        estimatedCostArs += (Number(item.quantity) || 0) * unitCost
       }
     }
+    estimatedCostArs = Math.round(estimatedCostArs)
+    const grossMarginArs = Math.max(0, Math.round(totalRevenue - estimatedCostArs))
+    const grossMarginPct = totalRevenue > 0 ? Math.round((grossMarginArs / totalRevenue) * 100) : 0
+
     const topProducts = Object.entries(productMap)
       .map(([name, v]) => ({ name, ...v }))
       .sort((a, b) => b.revenue - a.revenue)
       .slice(0, 5)
 
-    return { totalRevenue, totalOrders, avgTicket, topProducts }
+    return {
+      totalRevenue,
+      totalOrders,
+      avgTicket,
+      topProducts,
+      estimatedCostArs,
+      grossMarginArs,
+      grossMarginPct,
+      lowStockCount: lowStockProducts.length,
+      lowStockProducts,
+    }
   } catch {
-    return { totalRevenue: 0, totalOrders: 0, avgTicket: 0, topProducts: [] }
+    return emptyStats
   }
 }
 
@@ -546,18 +605,29 @@ export async function fetchFreshCantinaProducts(cleanTenantId: string): Promise<
   try {
     const { data: dbProducts, error: prodError } = await supabase
       .from('products')
-      .select('id, name, category, price_cents, stock, is_active')
+      .select('id, name, category, price_cents, cost_cents, stock, min_stock_alert, is_active')
       .eq('tenant_id', cleanId)
       .eq('is_active', true)
       .order('name', { ascending: true })
 
     if (!prodError && dbProducts && dbProducts.length > 0) {
-      return dbProducts.map((p: { id: string; name: string; category?: string; price_cents?: number; stock?: number; is_active?: boolean }) => ({
+      return dbProducts.map((p: {
+        id: string
+        name: string
+        category?: string
+        price_cents?: number
+        cost_cents?: number | null
+        stock?: number
+        min_stock_alert?: number | null
+        is_active?: boolean
+      }) => ({
         id: p.id,
         name: p.name,
         category: p.category || 'BEBIDAS',
         price: (p.price_cents ?? 0) / 100,
+        cost: (p.cost_cents ?? 0) / 100,
         stock: p.stock ?? 0,
+        min_stock_alert: p.min_stock_alert ?? 5,
         is_active: p.is_active ?? true,
       }))
     }
@@ -597,7 +667,9 @@ export async function fetchFreshCantinaProducts(cleanTenantId: string): Promise<
         name: p.name,
         category: p.category || 'BEBIDAS',
         price_cents: Math.round((p.price || 0) * 100),
+        cost_cents: Math.max(0, Math.round((p.cost || 0) * 100)),
         stock: Math.max(0, p.stock || 0),
+        min_stock_alert: Math.max(0, Math.round(p.min_stock_alert ?? 5)),
         is_active: p.is_active ?? true,
         updated_at: new Date().toISOString()
       }))
@@ -635,7 +707,9 @@ async function saveCantinaProductsDirect(
           name: p.name,
           category: p.category || 'BEBIDAS',
           price_cents: Math.round((p.price || 0) * 100),
+          cost_cents: Math.max(0, Math.round((p.cost || 0) * 100)),
           stock: Math.max(0, p.stock || 0),
+          min_stock_alert: Math.max(0, Math.round(p.min_stock_alert ?? 5)),
           is_active: p.is_active ?? true,
           updated_at: new Date().toISOString(),
         }
@@ -723,18 +797,21 @@ async function atomicModifyStock(
         )
         if (itemDelta && itemDelta.delta !== 0) {
           hasChanges = true
-          const nextStock = Math.max(0, (p.stock || 0) + itemDelta.delta)
-          if (nextStock <= 3 && (p.stock || 0) > 3) {
+          const prevStock = p.stock || 0
+          const nextStock = Math.max(0, prevStock + itemDelta.delta)
+          const threshold = Math.max(0, Number(p.min_stock_alert ?? 5))
+          if (nextStock <= threshold && prevStock > threshold) {
             void recordClubNotification({
               tenantId: cleanTenantId,
               type: 'STOCK_ALERT',
               category: 'ALERTS',
               title: 'Alerta de Stock Crítico en Cantina',
-              message: `El producto "${p.name}" se está agotando. Quedan solo ${nextStock} unidades disponibles en cantina.`,
+              message: `El producto "${p.name}" se está agotando. Quedan solo ${nextStock} unidades disponibles (umbral mínimo: ${threshold}).`,
               metadata: {
                 product_id: p.id,
                 product_name: p.name,
                 stock: nextStock,
+                min_stock_alert: threshold,
               },
             })
           }

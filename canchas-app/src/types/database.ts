@@ -520,6 +520,7 @@ export interface CreateBookingPayload {
   duration_minutes?: number
   claim_id?: string
   wallet_applied_ars?: number
+  coupon_code?: string
 }
 
 /** Respuesta del Server Action de checkout */
@@ -543,7 +544,7 @@ export interface CheckoutResponse {
   wa_url?: string
   wa_is_simulated?: boolean
   error?: string
-  error_code?: 'SLOT_UNAVAILABLE' | 'LOCK_FAILED' | 'MP_ERROR' | 'VALIDATION_ERROR' | 'CLUB_SUSPENDED_DUNNING' | 'CLUB_PENDING_ACTIVATION' | 'SLOT_IN_PAST' | 'PLAYER_RESTRICTED' | 'WAITLIST_PRIORITY_ACTIVE' | 'DB_INSERT_FAILED' | 'INVALID_PHONE_WALLET' | 'INSUFFICIENT_WALLET_BALANCE' | 'INVALID_DEPOSIT_AMOUNT' | 'PRICE_RESOLUTION_FAILED' | 'PRICE_CALCULATION_ERROR' | 'TENANT_NOT_FOUND' | 'COURT_NOT_FOUND'
+  error_code?: 'SLOT_UNAVAILABLE' | 'LOCK_FAILED' | 'MP_ERROR' | 'VALIDATION_ERROR' | 'CLUB_SUSPENDED_DUNNING' | 'CLUB_PENDING_ACTIVATION' | 'SLOT_IN_PAST' | 'PLAYER_RESTRICTED' | 'WAITLIST_PRIORITY_ACTIVE' | 'DB_INSERT_FAILED' | 'INVALID_PHONE_WALLET' | 'INSUFFICIENT_WALLET_BALANCE' | 'INVALID_DEPOSIT_AMOUNT' | 'INVALID_COUPON' | 'PRICE_RESOLUTION_FAILED' | 'PRICE_CALCULATION_ERROR' | 'TENANT_NOT_FOUND' | 'COURT_NOT_FOUND'
 }
 
 /** Notificación de webhook de Mercado Pago */

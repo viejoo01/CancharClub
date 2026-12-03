@@ -570,7 +570,7 @@ describe('Smoke Test E2E: Circuito Integral CancharClub (Código y BD Real)', ()
         .from('booking_payments')
         .select('*')
         .eq('booking_id', firstBookingId)
-        .eq('payment_method', 'cash')
+        .in('payment_method', ['EFECTIVO', 'cash'])
         .single()
 
       expect(paymentRecord).toBeDefined()

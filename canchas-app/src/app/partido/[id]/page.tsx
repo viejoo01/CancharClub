@@ -35,6 +35,7 @@ import { formatARS, buildWhatsAppLink } from '@/lib/utils'
 import {
   getMatchSplitDetails,
   recordPlayerSplitPayment,
+  createSplitPaymentPreferenceAction,
   type MatchSplitDetails,
 } from '@/actions/booking.actions'
 import { toast } from 'sonner'
@@ -151,6 +152,29 @@ export default function MatchSplitPage({
 
     setSubmittingPayment(true)
     try {
+      if (paymentMethod === 'MERCADOPAGO') {
+        const prefRes = await createSplitPaymentPreferenceAction({
+          bookingId: id,
+          playerName: payerName.trim(),
+          playerPhone: payerPhone.trim() || undefined,
+          amountArs: quotaPerPlayer,
+        })
+
+        if (prefRes.success && prefRes.initPoint) {
+          try {
+            if (typeof window !== 'undefined') {
+              localStorage.setItem('canchar_player_name', payerName.trim())
+              if (payerPhone.trim()) localStorage.setItem('canchar_player_phone', payerPhone.trim())
+            }
+          } catch {}
+          window.location.href = prefRes.initPoint
+          return
+        }
+
+        toast.error(prefRes.error || 'No se pudo generar el link de pago de Mercado Pago')
+        return
+      }
+
       const res = await recordPlayerSplitPayment({
         bookingId: id,
         playerName: payerName.trim(),

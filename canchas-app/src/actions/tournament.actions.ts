@@ -12,6 +12,8 @@ import { MercadoPagoConfig, Preference } from 'mercadopago'
 import { sendWhatsAppMessage } from '@/lib/whatsapp'
 import { getOrRefreshTenantMpToken } from '@/lib/mercadopago/oauth.server'
 import { decryptSecretToken } from '@/lib/crypto/token-cipher.server'
+import { getArgentinaTodayIso } from '@/lib/utils'
+import { invalidateDailyCashReportCache } from '@/lib/cache/server-caches.server'
 import type { 
   Tournament, 
   TournamentCategory, 
@@ -1776,13 +1778,14 @@ export async function createTournamentRegistrationPaymentPreference(teamId: stri
 export async function markTeamPaymentStatus(
   teamId: string,
   status: 'PAID' | 'PENDING' | 'EXEMPT',
-  amountPaidArs?: number
+  amountPaidArs?: number,
+  paymentMethod: 'CASH' | 'TRANSFER' | 'MERCADOPAGO' = 'CASH'
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const supabase = await createServiceClient()
     const { data: team } = await supabase
       .from('tournament_teams')
-      .select('id, category_id, category:tournament_categories(tournament_id, entry_fee_ars, tournament:tournaments(tenant_id))')
+      .select('id, name, payment_status, category_id, category:tournament_categories(tournament_id, entry_fee_ars, tournament:tournaments(name, tenant_id))')
       .eq('id', teamId)
       .maybeSingle()
 
@@ -1791,11 +1794,12 @@ export async function markTeamPaymentStatus(
     const catObj = team.category as unknown as {
       tournament_id?: string
       entry_fee_ars?: number
-      tournament?: { tenant_id?: string }
+      tournament?: { name?: string; tenant_id?: string }
     } | null
 
     const resourceTenantId = catObj?.tournament?.tenant_id
     const tournamentId = catObj?.tournament_id
+    const tourName = catObj?.tournament?.name || 'Torneo'
 
     if (!resourceTenantId) {
       return { success: false, error: 'Club o torneo no encontrado' }
@@ -1820,8 +1824,36 @@ export async function markTeamPaymentStatus(
 
     if (updateErr) return { success: false, error: updateErr.message }
 
+    // Contabilidad integrada Torneos -> Caja Diaria (evita duplicar si el equipo ya estaba PAID)
+    if (status === 'PAID' && team.payment_status !== 'PAID' && finalAmount > 0) {
+      const dbPaymentMethod =
+        paymentMethod === 'TRANSFER'
+          ? 'TRANSFERENCIA'
+          : paymentMethod === 'MERCADOPAGO'
+            ? 'MERCADO_PAGO'
+            : 'EFECTIVO'
+
+      try {
+        await supabase.from('booking_payments').insert({
+          tenant_id: resourceTenantId,
+          booking_id: null,
+          amount_ars: finalAmount,
+          amount_cents: Math.round(finalAmount * 100),
+          payment_method: dbPaymentMethod,
+          payment_type: 'BALANCE',
+          payment_date: getArgentinaTodayIso(),
+          registered_at: new Date().toISOString(),
+          notes: `Inscripción Torneo "${tourName}" - Equipo: ${team.name}`,
+        })
+        void invalidateDailyCashReportCache(resourceTenantId)
+      } catch (cashErr) {
+        console.warn('[markTeamPaymentStatus] Error asentando ingreso en Caja Diaria:', cashErr)
+      }
+    }
+
     await invalidateTournamentCache(resourceTenantId, tournamentId)
     revalidatePath('/dashboard/torneos')
+    revalidatePath('/dashboard/caja')
     if (tournamentId) revalidatePath(`/torneo/${tournamentId}`)
     return { success: true }
   } catch (err) {

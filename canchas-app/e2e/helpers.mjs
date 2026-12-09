@@ -195,6 +195,7 @@ export async function provisionEphemeralClubAdmin(env) {
 
   const tenants = await tenantsRes.json()
   let selectedTenant = null
+  let ephemeralTenantId = null
 
   for (const tenant of tenants) {
     if (tenant.subscription_status === 'LOCKED' || tenant.subscription_status === 'PAUSED') continue
@@ -212,7 +213,99 @@ export async function provisionEphemeralClubAdmin(env) {
   }
 
   if (!selectedTenant) {
-    throw new Error('No se encontró ningún club activo con canchas activas en Supabase para correr E2E.')
+    const uniqueTs = Date.now()
+    const tenantCreateRes = await fetch(`${supabaseUrl}/rest/v1/tenants`, {
+      method: 'POST',
+      headers: {
+        ...headers,
+        Prefer: 'return=representation',
+      },
+      body: JSON.stringify({
+        name: 'Club E2E Playwright',
+        slug: `club-e2e-${uniqueTs}`,
+        email: `e2e-club-${uniqueTs}@club.com`,
+        is_active: true,
+        subscription_status: 'ACTIVE',
+        city: 'San Miguel de Tucumán',
+        province: 'Tucumán',
+        address: 'Av. Aconquija 1000',
+        phone_whatsapp: '5493815550099',
+        bank_alias: 'clube2e.demo',
+        bank_cbu: '0000003100010000000099',
+        description: JSON.stringify({
+          trial_ends_at: new Date(Date.now() + 14 * 86400000).toISOString(),
+          bank_name: 'Banco Demo',
+          bank_account_holder: 'Club E2E SRL',
+        }),
+      }),
+    })
+
+    if (!tenantCreateRes.ok) {
+      const tErr = await tenantCreateRes.text().catch(() => '')
+      throw new Error(`No se pudo crear club efímero para E2E (${tenantCreateRes.status}): ${tErr}`)
+    }
+
+    const createdTenants = await tenantCreateRes.json()
+    const ephemeralTenant = Array.isArray(createdTenants) ? createdTenants[0] : createdTenants
+    if (!ephemeralTenant?.id) {
+      throw new Error('No se recibió id del club efímero creado para E2E.')
+    }
+    ephemeralTenantId = ephemeralTenant.id
+
+    const courtCreateRes = await fetch(`${supabaseUrl}/rest/v1/courts`, {
+      method: 'POST',
+      headers: {
+        ...headers,
+        Prefer: 'return=representation',
+      },
+      body: JSON.stringify({
+        tenant_id: ephemeralTenantId,
+        name: 'Cancha 1',
+        sport: 'PADEL',
+        surface: 'CRISTAL',
+        slot_duration_minutes: 90,
+        has_lights: true,
+        is_indoor: false,
+        is_active: true,
+        display_order: 1,
+      }),
+    })
+
+    if (!courtCreateRes.ok) {
+      const cErr = await courtCreateRes.text().catch(() => '')
+      await fetch(`${supabaseUrl}/rest/v1/tenants?id=eq.${ephemeralTenantId}`, { method: 'DELETE', headers }).catch(() => {})
+      throw new Error(`No se pudo crear cancha efímera para E2E (${courtCreateRes.status}): ${cErr}`)
+    }
+
+    const createdCourts = await courtCreateRes.json()
+    const ephemeralCourt = Array.isArray(createdCourts) ? createdCourts[0] : createdCourts
+
+    if (ephemeralCourt?.id) {
+      await fetch(`${supabaseUrl}/rest/v1/price_rules`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          tenant_id: ephemeralTenantId,
+          court_id: ephemeralCourt.id,
+          name: 'Tarifa Base E2E',
+          day_of_week: [1, 2, 3, 4, 5, 6, 7],
+          time_from: '08:00:00',
+          time_to: '23:59:59',
+          price_cents: 3000000,
+          deposit_pct: 30,
+          priority: 0,
+          is_active: true,
+        }),
+      })
+    }
+
+    selectedTenant = {
+      id: ephemeralTenant.id,
+      name: ephemeralTenant.name,
+      slug: ephemeralTenant.slug,
+      is_active: true,
+      subscription_status: 'ACTIVE',
+    }
   }
 
   if (env.E2E_CLUB_EMAIL && env.E2E_CLUB_PASSWORD) {
@@ -273,6 +366,14 @@ export async function provisionEphemeralClubAdmin(env) {
   const cleanup = async () => {
     await fetch(`${supabaseUrl}/rest/v1/profiles?id=eq.${userId}`, { method: 'DELETE', headers }).catch(() => {})
     await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, { method: 'DELETE', headers }).catch(() => {})
+    if (ephemeralTenantId) {
+      await fetch(`${supabaseUrl}/rest/v1/booking_payments?tenant_id=eq.${ephemeralTenantId}`, { method: 'DELETE', headers }).catch(() => {})
+      await fetch(`${supabaseUrl}/rest/v1/bookings?tenant_id=eq.${ephemeralTenantId}`, { method: 'DELETE', headers }).catch(() => {})
+      await fetch(`${supabaseUrl}/rest/v1/price_rules?tenant_id=eq.${ephemeralTenantId}`, { method: 'DELETE', headers }).catch(() => {})
+      await fetch(`${supabaseUrl}/rest/v1/courts?tenant_id=eq.${ephemeralTenantId}`, { method: 'DELETE', headers }).catch(() => {})
+      await fetch(`${supabaseUrl}/rest/v1/profiles?tenant_id=eq.${ephemeralTenantId}`, { method: 'DELETE', headers }).catch(() => {})
+      await fetch(`${supabaseUrl}/rest/v1/tenants?id=eq.${ephemeralTenantId}`, { method: 'DELETE', headers }).catch(() => {})
+    }
   }
 
   return {

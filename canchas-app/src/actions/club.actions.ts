@@ -27,10 +27,6 @@ import { getVenueBookings } from '@/config/venues-data'
 import { getMaxCourtsAllowedForPlan, COURT_LIMIT_EXCEEDED_MESSAGE, type SaaSPlanId } from '@/config/saas-plans'
 import { syncPreapprovalAmountIfNeeded } from '@/lib/billing/saas-billing-internal.server'
 import { advanceWaitlistCascade } from '@/actions/waitlist.actions'
-import {
-  getCachedCalendarBookings,
-  setCachedCalendarBookings,
-} from '@/lib/cache/server-caches.server'
 
 // ─── NORMALIZADORES DE ENUMS POSTGRESQL ───────────────────────────────────────
 
@@ -553,19 +549,25 @@ export interface CalendarBookingItem {
   }
 }
 
-export async function getCalendarBookings(tenantId: string | null | undefined, dateIso: string): Promise<CalendarBookingItem[]> {
+export interface CalendarBookingsResult {
+  ok: boolean
+  bookings: CalendarBookingItem[]
+  error?: string
+}
+
+async function fetchCalendarBookingsInternal(
+  tenantId: string | null | undefined,
+  dateIso: string
+): Promise<CalendarBookingsResult> {
   try {
     const effectiveTenantId = await resolveEffectiveTenantId(tenantId)
-    if (!effectiveTenantId) return []
+    if (!effectiveTenantId) {
+      return { ok: false, bookings: [], error: 'Club no especificado' }
+    }
 
     const auth = await assertTenantMember(effectiveTenantId)
-    if (!auth.authorized) return []
-
-    // Revisar caché en memoria (TTL de 20 segundos) para evitar saturar Supabase con polling
-    const cacheKey = `${effectiveTenantId}_${dateIso}`
-    const cached = getCachedCalendarBookings<CalendarBookingItem[]>(cacheKey)
-    if (cached) {
-      return cached
+    if (!auth.authorized) {
+      return { ok: false, bookings: [], error: auth.error || 'No autorizado' }
     }
 
     const supabase = await createServiceClient()
@@ -595,8 +597,8 @@ export async function getCalendarBookings(tenantId: string | null | undefined, d
       .order('created_at', { ascending: true })
 
     if (error) {
-      console.warn('[getCalendarBookings] Fallback a datos locales/demo:', error.message || error)
-      return []
+      console.warn('[getCalendarBookings] Error consultando PostgreSQL:', error.message || error)
+      return { ok: false, bookings: [], error: error.message || 'Error consultando reservas' }
     }
 
     interface RawDbBooking {
@@ -748,13 +750,30 @@ export async function getCalendarBookings(tenantId: string | null | undefined, d
       }
     })
 
-    // Guardar en caché con expiración a los 20 segundos
-    setCachedCalendarBookings(cacheKey, mapped, 20_000)
-    return mapped
+    return { ok: true, bookings: mapped }
   } catch (err) {
-    console.warn('[getCalendarBookings] Fallback por excepción:', err)
-    return []
+    console.warn('[getCalendarBookings] Excepción consultando turnos:', err)
+    return {
+      ok: false,
+      bookings: [],
+      error: err instanceof Error ? err.message : 'Error consultando reservas',
+    }
   }
+}
+
+export async function getCalendarBookingsWithStatus(
+  tenantId: string | null | undefined,
+  dateIso: string
+): Promise<CalendarBookingsResult> {
+  return fetchCalendarBookingsInternal(tenantId, dateIso)
+}
+
+export async function getCalendarBookings(
+  tenantId: string | null | undefined,
+  dateIso: string
+): Promise<CalendarBookingItem[]> {
+  const res = await fetchCalendarBookingsInternal(tenantId, dateIso)
+  return res.bookings
 }
 
 // ─── REGLAS DE PRECIOS ────────────────────────────────────────────────────────
@@ -2500,21 +2519,28 @@ export async function getClubOccupiedSlots(
       }
     }
 
-    // 1. Verificar reservas en memoria (0ms, para reservas recién hechas o manuales)
-    const inMemoryBookings = getVenueBookings(tenantId, dateIso)
-    for (const b of inMemoryBookings) {
-      if (!String(b.status).toUpperCase().includes('CANCEL')) {
-        if (b.starts_at) {
-          const startD = parseArgentinaDate(b.starts_at)
-          const endD = b.ends_at ? parseArgentinaDate(b.ends_at) : new Date(startD.getTime() + 60 * 60 * 1000)
-          if (!isNaN(startD.getTime())) {
-            const cName = Array.isArray(b.courts) ? b.courts[0]?.name : b.courts?.name
-            let curr = new Date(startD.getTime())
-            const limit = !isNaN(endD.getTime()) && endD.getTime() > startD.getTime() ? endD.getTime() : startD.getTime() + 30 * 60 * 1000
-            while (curr.getTime() < limit) {
-              const timeStr = getArgentinaTimeStr(curr)
-              addSlot(b.court_id, cName, timeStr)
-              curr = new Date(curr.getTime() + 30 * 60 * 1000)
+    const isRealUuidTenant = Boolean(
+      tenantId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(tenantId)
+    )
+
+    // 1. Solo usar reservas en memoria cuando no existe tenant UUID real (entorno demo/mock).
+    // Para clubes reales en PostgreSQL, evitar leer arrays locales por isolate que desincronizan el Edge.
+    if (!isRealUuidTenant) {
+      const inMemoryBookings = getVenueBookings(tenantId, dateIso)
+      for (const b of inMemoryBookings) {
+        if (!String(b.status).toUpperCase().includes('CANCEL')) {
+          if (b.starts_at) {
+            const startD = parseArgentinaDate(b.starts_at)
+            const endD = b.ends_at ? parseArgentinaDate(b.ends_at) : new Date(startD.getTime() + 60 * 60 * 1000)
+            if (!isNaN(startD.getTime())) {
+              const cName = Array.isArray(b.courts) ? b.courts[0]?.name : b.courts?.name
+              let curr = new Date(startD.getTime())
+              const limit = !isNaN(endD.getTime()) && endD.getTime() > startD.getTime() ? endD.getTime() : startD.getTime() + 30 * 60 * 1000
+              while (curr.getTime() < limit) {
+                const timeStr = getArgentinaTimeStr(curr)
+                addSlot(b.court_id, cName, timeStr)
+                curr = new Date(curr.getTime() + 30 * 60 * 1000)
+              }
             }
           }
         }
@@ -2522,14 +2548,14 @@ export async function getClubOccupiedSlots(
     }
 
     // 2. Consultar PostgreSQL en Supabase si tenantId es un UUID válido
-    if (tenantId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(tenantId)) {
+    if (isRealUuidTenant) {
       const supabase = await createServiceClient()
       const startOfDay = new Date(`${dateIso}T00:00:00-03:00`).toISOString()
       const endOfDay = new Date(`${dateIso}T23:59:59-03:00`).toISOString()
 
       const { data: dbBookings } = await supabase
         .from('bookings')
-        .select('id, court_id, booked_at, status, lock_expires_at, courts(id, name)')
+        .select('id, court_id, booked_at, status, lock_expires_at, payment_method, courts(id, name)')
         .eq('tenant_id', tenantId)
         .filter('booked_at', 'ov', `[${startOfDay},${endOfDay}]`)
         .neq('status', 'cancelled')
@@ -2539,8 +2565,9 @@ export async function getClubOccupiedSlots(
         const expiredPendingIds: string[] = []
 
         for (const b of dbBookings) {
-          // Si es un checkout en 'pending_deposit' cuyo candado expiró (ej. > 7 minutos), ignorar este turno para que la cancha quede libre
-          if (b.status === 'pending_deposit' && b.lock_expires_at) {
+          // Solo expira el candado temporal (7 min) de checkouts online de Mercado Pago;
+          // las reservas por transferencia bancaria en pending_deposit no deben liberarse ni auto-cancelarse.
+          if (b.status === 'pending_deposit' && b.payment_method === 'mercadopago' && b.lock_expires_at) {
             const expMs = new Date(b.lock_expires_at).getTime()
             if (!isNaN(expMs) && expMs < nowMs) {
               if (b.id) expiredPendingIds.push(b.id)
@@ -2568,16 +2595,17 @@ export async function getClubOccupiedSlots(
           }
         }
 
-        // Auto-cancelación no bloqueante en base de datos para no acumular registros huérfanos
+        // Auto-cancelación únicamente para checkouts MP expirados, con filtro payment_method = 'mercadopago' como doble resguardo
         if (expiredPendingIds.length > 0) {
           try {
             await supabase
               .from('bookings')
               .update({
                 status: 'cancelled',
-                staff_notes: 'Candado de checkout expirado (auto-liberado por el sistema)'
+                staff_notes: 'Candado de checkout Mercado Pago expirado (auto-liberado por el sistema)'
               })
               .in('id', expiredPendingIds)
+              .eq('payment_method', 'mercadopago')
           } catch (cleanErr) {
             console.warn('[getOccupiedSlotsForDate] Limpieza background de turnos expirados notice:', cleanErr)
           }

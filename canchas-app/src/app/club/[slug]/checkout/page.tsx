@@ -17,7 +17,9 @@ import {
   Send, 
   Wallet,
   Sparkles,
-  Zap
+  Zap,
+  Tag,
+  X
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -28,6 +30,7 @@ import { formatARS, getArgentinaTodayIso, getArgentinaTimeStr, isSlotTimeInPast,
 import { initiateOnlineCheckout } from '@/actions/booking.actions'
 import { 
   getPlayerWalletBalance, 
+  validatePromoCoupon,
   type PlayerWallet
 } from '@/actions/coupons-and-wallet.actions'
 import { toast } from 'sonner'
@@ -191,6 +194,15 @@ function CheckoutContent({ params }: { params: Promise<{ slug: string }> }) {
   const [walletChecking, setWalletChecking] = useState(false)
   const [useWalletCredits, setUseWalletCredits] = useState(true)
 
+  // Cupones Promocionales del Club
+  const [couponInput, setCouponInput] = useState('')
+  const [couponLoading, setCouponLoading] = useState(false)
+  const [couponError, setCouponError] = useState<string | null>(null)
+  const [appliedCoupon, setAppliedCoupon] = useState<{
+    code: string
+    discountArs: number
+  } | null>(null)
+
   // Método de pago: Por defecto Transferencia directa a la cuenta del club
   const [paymentMethod, setPaymentMethod] = useState<'TRANSFER' | 'MERCADOPAGO'>('TRANSFER')
 
@@ -242,14 +254,59 @@ function CheckoutContent({ params }: { params: Promise<{ slug: string }> }) {
     }
   }, [customerPhone, resolvedTenantId, club?.id])
 
-  // Cálculos dinámicos de montos con Billetera Virtual
-  const effectiveTotal = total
-  const baseDeposit = deposit
+  // Cálculos dinámicos de montos con Cupón Promocional + Billetera Virtual (espejando fórmula exacta del servidor)
+  const couponDiscountArs = appliedCoupon ? Math.min(total, Math.max(0, appliedCoupon.discountArs)) : 0
+  const effectiveTotal = Math.max(0, total - couponDiscountArs)
+  const depositRatio = total > 0 ? deposit / total : 0.5
+  const baseDeposit = Math.min(effectiveTotal, Math.round(effectiveTotal * depositRatio))
 
   const walletAvailable = playerWallet?.balanceArs || 0
   const walletApplied = useWalletCredits ? Math.min(walletAvailable, baseDeposit) : 0
   const payableDeposit = Math.max(0, baseDeposit - walletApplied)
   const remainingAtClub = Math.max(0, effectiveTotal - baseDeposit)
+
+  const handleApplyCoupon = async () => {
+    const cleanCode = couponInput.trim().toUpperCase()
+    const targetTenantId = resolvedTenantId || (club?.id && club.id.length > 10 ? club.id : '')
+    if (!cleanCode) {
+      setCouponError('Ingresá un código de cupón.')
+      return
+    }
+    if (!targetTenantId) {
+      setCouponError('No se pudo identificar el club para validar el cupón.')
+      return
+    }
+    setCouponLoading(true)
+    setCouponError(null)
+    try {
+      const res = await validatePromoCoupon({
+        tenantId: targetTenantId,
+        code: cleanCode,
+        totalAmountArs: total,
+      })
+      if (!res.valid || !res.couponCode) {
+        setAppliedCoupon(null)
+        setCouponError(res.error || 'Cupón inválido o vencido.')
+        return
+      }
+      setAppliedCoupon({
+        code: res.couponCode,
+        discountArs: res.discountArs,
+      })
+      setCouponInput(res.couponCode)
+      toast.success(`Cupón ${res.couponCode} aplicado (-${formatARS(res.discountArs)})`)
+    } catch {
+      setCouponError('No se pudo validar el cupón en este momento.')
+    } finally {
+      setCouponLoading(false)
+    }
+  }
+
+  const handleRemoveCoupon = () => {
+    setAppliedCoupon(null)
+    setCouponError(null)
+    setCouponInput('')
+  }
 
   const formatTimer = (secs: number) => {
     const mins = Math.floor(secs / 60)
@@ -341,6 +398,7 @@ function CheckoutContent({ params }: { params: Promise<{ slug: string }> }) {
           payment_method: payableDeposit === 0 ? 'TRANSFER' : paymentMethod,
           claim_id: activeClaimToken,
           wallet_applied_ars: walletApplied > 0 ? walletApplied : undefined,
+          coupon_code: appliedCoupon?.code || undefined,
         },
         (
           courtObj?.slotDurationMinutes === 60
@@ -527,6 +585,15 @@ function CheckoutContent({ params }: { params: Promise<{ slug: string }> }) {
                 <span>Precio regular de la cancha:</span>
                 <span className="text-slate-200 font-semibold">{formatARS(total)}</span>
               </div>
+              {couponDiscountArs > 0 && appliedCoupon && (
+                <div className="flex justify-between text-emerald-300 font-medium">
+                  <span className="flex items-center gap-1">
+                    <Tag className="w-3 h-3" />
+                    <span>Cupón {appliedCoupon.code}:</span>
+                  </span>
+                  <span>-{formatARS(couponDiscountArs)}</span>
+                </div>
+              )}
               <div className="flex justify-between text-slate-400">
                 <span>Saldo restante en recepción:</span>
                 <span className="text-slate-300 font-semibold">{formatARS(remainingAtClub)}</span>
@@ -548,6 +615,57 @@ function CheckoutContent({ params }: { params: Promise<{ slug: string }> }) {
                   {payableDeposit === 0 ? '¡CUBIERTA (100%)!' : formatARS(payableDeposit)}
                 </span>
               </div>
+            </div>
+
+            {/* Cupón promocional */}
+            <div className="border-t border-slate-800/80 pt-3 space-y-1.5">
+              {appliedCoupon ? (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-950/40 border border-emerald-500/30 text-xs">
+                  <div className="flex items-center gap-2 text-emerald-300 font-semibold min-w-0">
+                    <Tag className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">Cupón {appliedCoupon.code} aplicado (-{formatARS(couponDiscountArs)})</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleRemoveCoupon}
+                    className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+                    title="Quitar cupón"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-2">
+                    <div className="relative flex-1">
+                      <Tag className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <Input
+                        type="text"
+                        placeholder="Código de cupón (opcional)"
+                        value={couponInput}
+                        onChange={(e) => {
+                          setCouponInput(e.target.value.toUpperCase())
+                          if (couponError) setCouponError(null)
+                        }}
+                        className="h-9 pl-8 rounded-xl bg-slate-950 border-slate-800 text-xs uppercase font-mono placeholder:normal-case placeholder:font-sans"
+                      />
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={couponLoading || !couponInput.trim()}
+                      onClick={handleApplyCoupon}
+                      className="h-9 px-3 rounded-xl border-emerald-500/40 text-emerald-300 hover:bg-emerald-950/50 text-xs font-bold shrink-0"
+                    >
+                      {couponLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : 'Aplicar'}
+                    </Button>
+                  </div>
+                  {couponError && (
+                    <p className="text-[11px] text-rose-400 font-medium">{couponError}</p>
+                  )}
+                </div>
+              )}
             </div>
           </CardContent>
         </Card>

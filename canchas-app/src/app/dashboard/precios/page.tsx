@@ -17,6 +17,7 @@ import {
 } from '@/components/ui/dialog'
 import { InflationAdjustModal } from '@/components/dashboard/inflation-adjust-modal'
 import { DynamicPricingModal } from '@/components/dashboard/dynamic-pricing-modal'
+import { PromoCouponsPanel } from '@/components/dashboard/promo-coupons-panel'
 import { formatARS } from '@/lib/utils'
 import { createPriceRule, updatePriceRule, getClubPriceRules, deletePriceRule, getClubCourts } from '@/actions/club.actions'
 import { toast } from 'sonner'
@@ -1138,6 +1139,9 @@ export default function PreciosPage() {
           </form>
         </DialogContent>
       </Dialog>
+
+      {/* Sección de Cupones Promocionales */}
+      <PromoCouponsPanel tenantId={tenantId} isOwner={isOwner} />
 
       {/* Modal Ajuste Masivo por Inflación (3C) */}
       <InflationAdjustModal

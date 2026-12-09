@@ -20,6 +20,7 @@ import {
 import { getArgentinaTodayIso } from '@/lib/utils'
 import { calculateReactivationFee } from '@/lib/saas-pricing'
 import { reportError } from '@/lib/observability/error-reporter'
+import { sendSaaSBillingAlertEmail } from '@/lib/notifications/email.service'
 
 export const dynamic = 'force-dynamic'
 
@@ -160,7 +161,7 @@ export async function handleBillingWebhook(request: NextRequest, preReadRawBody?
 
     const platformAccessToken = process.env.MP_SUPERADMIN_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN
 
-    // ─── 3. CASO 1: SUSCRIPCIÓN PREAPPROVAL CREADA / AUTORIZADA ─────────────────
+    // ─── 3. CASO 1: SUSCRIPCIÓN PREAPPROVAL CREADA / AUTORIZADA / PAUSADA / CANCELADA ──
     if (notification.type === 'subscription_preapproval') {
       const preapprovalId = String(paymentId)
       if (platformAccessToken && !platformAccessToken.startsWith('TEST-0000000000000000')) {
@@ -173,14 +174,102 @@ export async function handleBillingWebhook(request: NextRequest, preReadRawBody?
             cache: 'no-store',
           })
           if (preRes.ok) {
-            const preData = await preRes.json()
+            const preData = (await preRes.json()) as {
+              external_reference?: string | null
+              status?: string | null
+            }
             let pTenantId: string | null = null
             if (preData?.external_reference?.startsWith('saas_preapproval_')) {
               pTenantId = preData.external_reference.replace('saas_preapproval_', '')
             }
+
+            if (!pTenantId) {
+              const { data: matchedTenant } = await supabase
+                .from('tenants')
+                .select('id')
+                .eq('mp_preapproval_id', preapprovalId)
+                .maybeSingle()
+              if (matchedTenant?.id) {
+                pTenantId = matchedTenant.id
+              }
+            }
+
             if (pTenantId && preData.status === 'authorized') {
               await confirmPreapprovalSubscriptionFromMercadoPagoInternal(pTenantId, preapprovalId)
               return NextResponse.json({ received: true, preapproval: true, tenant_id: pTenantId, status: preData.status })
+            }
+
+            if (pTenantId && (preData.status === 'paused' || preData.status === 'cancelled')) {
+              const nowIso = new Date().toISOString()
+              const { data: tenantInfo } = await supabase
+                .from('tenants')
+                .select('id, name, email, description')
+                .eq('id', pTenantId)
+                .maybeSingle()
+
+              let meta: Record<string, unknown> = {}
+              if (tenantInfo?.description) {
+                try {
+                  meta = JSON.parse(tenantInfo.description) as Record<string, unknown>
+                } catch {}
+              }
+
+              const nextMeta: Record<string, unknown> = {
+                ...meta,
+                card_linked: false,
+                auto_debit_enabled: false,
+                mp_preapproval_status: preData.status,
+                card_unlinked_at: nowIso,
+              }
+
+              await supabase
+                .from('tenants')
+                .update({
+                  mp_preapproval_id: null,
+                  description: JSON.stringify(nextMeta),
+                  updated_at: nowIso,
+                })
+                .eq('id', pTenantId)
+
+              await recordAutoDebitAlertInternal(supabase, {
+                tenantId: pTenantId,
+                type: 'FAILED',
+                timestamp: nowIso,
+                detail: `Mercado Pago informó la suscripción automática en estado "${preData.status}". Volvé a vincular tu tarjeta o aboná manualmente desde Facturación.`,
+              })
+
+              try {
+                await supabase.from('audit_log').insert({
+                  tenant_id: pTenantId,
+                  action: 'SAAS_PREAPPROVAL_STATUS_CHANGED',
+                  entity_type: 'tenants',
+                  entity_id: pTenantId,
+                  changes: {
+                    preapproval_id: preapprovalId,
+                    new_status: preData.status,
+                    card_unlinked: true,
+                  },
+                })
+              } catch {}
+
+              if (tenantInfo?.email) {
+                try {
+                  await sendSaaSBillingAlertEmail({
+                    clubEmail: tenantInfo.email,
+                    clubName: tenantInfo.name || pTenantId,
+                    status: 'PREAPPROVAL_CANCELLED',
+                    detail: `Mercado Pago cambió el estado de tu débito automático (${preapprovalId}) a "${preData.status}". Desvinculamos el contrato anterior para evitar rechazos silenciosos. Ingresá al panel para volver a vincular una tarjeta o abonar manualmente.`,
+                  })
+                } catch {}
+              }
+
+              return NextResponse.json({
+                received: true,
+                preapproval: true,
+                tenant_id: pTenantId,
+                status: preData.status,
+                card_unlinked: true,
+              })
             }
           }
         } catch (subErr) {

@@ -497,16 +497,18 @@ export async function initiateOnlineCheckout(
       }
     }
 
-    // 2.3 LIMPIEZA PREVENTIVA: Si existe una reserva huérfana en 'pending_deposit' cuyo candado ya venció, cancelarla
+    // 2.3 LIMPIEZA PREVENTIVA: Si existe una reserva huérfana de Mercado Pago en 'pending_deposit' cuyo candado ya venció, cancelarla.
+    // NUNCA auto-cancelar reservas por transferencia bancaria ('bank_transfer') a los 7 minutos.
     try {
       await supabase
         .from('bookings')
         .update({
           status: 'cancelled',
-          staff_notes: 'Candado de checkout expirado — liberado para nuevo intento online'
+          staff_notes: 'Candado de checkout Mercado Pago expirado — liberado para nuevo intento online'
         })
         .eq('court_id', effectiveCourtId)
         .eq('status', 'pending_deposit')
+        .eq('payment_method', 'mercadopago')
         .filter('booked_at', 'ov', bookingRange)
         .lt('lock_expires_at', new Date().toISOString())
     } catch (cleanupErr) {
@@ -520,6 +522,13 @@ export async function initiateOnlineCheckout(
       ? walletActuallyAppliedArs
       : (finalDepositArs + walletActuallyAppliedArs)
     const initialBalanceDueArs = Math.max(0, finalTotalArs - initialAccreditedArs)
+
+    // Solo los checkouts online de Mercado Pago pendientes tienen TTL de candado de 7 minutos;
+    // las transferencias bancarias en modo MANUAL permanecen vigentes hasta confirmación o anulación del club.
+    const lockExpiresAt =
+      payload.payment_method === 'MERCADOPAGO' && initialStatus === 'pending_deposit'
+        ? new Date(Date.now() + 420_000).toISOString()
+        : null
 
     const { error: insertError } = await supabase
       .from('bookings')
@@ -538,7 +547,7 @@ export async function initiateOnlineCheckout(
         customer_email: payload.customer_email || null,
         staff_notes: noteText,
         redis_lock_key: lockKey,
-        lock_expires_at: new Date(Date.now() + 420_000).toISOString(),
+        lock_expires_at: lockExpiresAt,
       })
 
     if (insertError) {

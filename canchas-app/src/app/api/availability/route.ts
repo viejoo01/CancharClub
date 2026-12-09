@@ -75,10 +75,10 @@ export async function GET(request: NextRequest) {
   const windowStartIso = new Date(`${dateFrom}T00:00:00-03:00`).toISOString()
   const windowEndIso = new Date(`${dateTo}T23:59:59.999-03:00`).toISOString()
 
-  // 5. Consultar reservas activas (SOLO booked_at, status y lock_expires_at, NUNCA datos personales de clientes)
+  // 5. Consultar reservas activas (SOLO booked_at, status, payment_method y lock_expires_at, NUNCA datos personales de clientes)
   const { data: bookings } = await serviceClient
     .from('bookings')
-    .select('booked_at, status, lock_expires_at')
+    .select('booked_at, status, lock_expires_at, payment_method')
     .eq('court_id', courtId)
     .filter('booked_at', 'ov', `[${windowStartIso},${windowEndIso}]`)
     .neq('status', 'cancelled')
@@ -101,8 +101,14 @@ export async function GET(request: NextRequest) {
 
   for (const b of bookings || []) {
     if (!b.booked_at) continue
-    // Si la reserva está en pending_deposit pero su tiempo de gracia (lock_expires_at) ya expiró, no bloquear el turno
-    if (b.status === 'pending_deposit' && b.lock_expires_at && new Date(b.lock_expires_at).getTime() < Date.now()) {
+    // Solo liberar si era checkout online de Mercado Pago cuyo candado temporal expiró;
+    // las reservas por transferencia bancaria mantienen ocupado el turno hasta confirmación/anulación manual.
+    if (
+      b.status === 'pending_deposit' &&
+      b.payment_method === 'mercadopago' &&
+      b.lock_expires_at &&
+      new Date(b.lock_expires_at).getTime() < Date.now()
+    ) {
       continue
     }
     const parsed = parseTstzRange(String(b.booked_at))
@@ -155,7 +161,7 @@ export async function GET(request: NextRequest) {
 
   return NextResponse.json({ slots: generatedSlots }, {
     headers: {
-      'Cache-Control': 'public, max-age=15, stale-while-revalidate=30',
+      'Cache-Control': 'no-store, max-age=0',
     }
   })
 }

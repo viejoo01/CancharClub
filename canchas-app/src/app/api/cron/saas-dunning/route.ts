@@ -16,6 +16,7 @@ import { calculateClubSaaSFee } from '@/lib/saas-pricing'
 import { checkAndReleaseOverdueRecurringSlotsInternal, rollForwardActiveRecurringSlotsInternal } from '@/lib/recurring-slots.server'
 import { syncPreapprovalAmountIfNeeded, recordAutoDebitAlertInternal, executeTenantAutoDebit } from '@/lib/billing/saas-billing-internal.server'
 import { reportError } from '@/lib/observability/error-reporter'
+import { sendSaaSBillingAlertEmail } from '@/lib/notifications/email.service'
 import { getArgentinaTodayIso, parseArgentinaDate } from '@/lib/utils'
 
 export const dynamic = 'force-dynamic'
@@ -50,7 +51,7 @@ async function handleDunning(request: NextRequest) {
     // 2. Obtener todos los tenants registrados
     const { data: tenants, error: tenantsErr } = await supabase
       .from('tenants')
-      .select('id, name, slug, subscription_status, is_active, created_at, description, base_slots_plan, plan_id, mp_preapproval_id')
+      .select('id, name, slug, email, subscription_status, is_active, created_at, description, base_slots_plan, plan_id, mp_preapproval_id')
 
     if (tenantsErr || !tenants) {
       console.error('[SaaS Dunning] Error al listar tenants:', tenantsErr)
@@ -243,10 +244,12 @@ async function handleDunning(request: NextRequest) {
           }
 
           // Sincronizar dinámicamente el monto del débito recurrente en Mercado Pago
-          // si las tarifas del club o cantidad de canchas activas cambiaron
-          syncPreapprovalAmountIfNeeded(tenant.id, dueAmount).catch(syncErr => {
+          // esperando la respuesta para evitar que el Edge Worker cierre antes de actualizar la cuota
+          try {
+            await syncPreapprovalAmountIfNeeded(tenant.id, dueAmount)
+          } catch (syncErr) {
             console.warn(`[SaaS Dunning] Aviso al sincronizar cuota en Mercado Pago para ${tenant.id}:`, syncErr)
-          })
+          }
         }
       }
 
@@ -313,11 +316,15 @@ async function handleDunning(request: NextRequest) {
         } else if (daysOverdue >= 13) {
           targetStatus = 'PARTIALLY_SUSPENDED'
           isActive = true
+        } else if (hasCard) {
+          // Clubes con tarjeta vinculada: Día 0 intento 1, Día 1 reintento 2, Día 2+ comienza mora (+3% diario)
+          targetStatus = daysOverdue >= 2 ? 'GRACE_PERIOD' : 'PAYMENT_PENDING'
+          isActive = true
         } else if (daysOverdue >= 8) {
           targetStatus = 'GRACE_PERIOD'
           isActive = true
         } else {
-          // Días 1 a 7 desde la fecha de vencimiento mensual
+          // Días 1 a 7 desde la fecha de vencimiento mensual (cobro manual / post-trial)
           targetStatus = 'PAYMENT_PENDING'
           isActive = true
         }
@@ -368,6 +375,34 @@ async function handleDunning(request: NextRequest) {
             newStatus: targetStatus,
             daysOverdue,
           })
+
+          // Notificar por correo electrónico si cambió a un estado de cobranza/mora/suspensión
+          if (
+            tenant.email &&
+            (targetStatus === 'PAYMENT_PENDING' ||
+              targetStatus === 'GRACE_PERIOD' ||
+              targetStatus === 'PARTIALLY_SUSPENDED' ||
+              targetStatus === 'LOCKED')
+          ) {
+            const detailByStatus: Record<'PAYMENT_PENDING' | 'GRACE_PERIOD' | 'PARTIALLY_SUSPENDED' | 'LOCKED', string> = {
+              PAYMENT_PENDING: 'Tu cuota mensual de CancharClub ya se encuentra vencida y pendiente de acreditación. Abonala a término para evitar recargos.',
+              GRACE_PERIOD: 'Tu suscripción ingresó en período de mora (+3% diario por atraso). Regularizá el pago cuanto antes para evitar corte del portal público.',
+              PARTIALLY_SUSPENDED: 'Último aviso: el portal público de reservas fue restringido por mora acumulada. Tenés menos de 48 horas antes del bloqueo total del panel.',
+              LOCKED: 'Tu cuenta fue suspendida por superar los 15 días de mora. Al regularizar la factura pendiente, el acceso vuelve a activarse automáticamente.',
+            }
+            try {
+              await sendSaaSBillingAlertEmail({
+                clubEmail: tenant.email,
+                clubName: tenant.name || tenant.slug || tenant.id,
+                status: targetStatus,
+                amountArs: oldestInv.amount,
+                daysOverdue,
+                detail: detailByStatus[targetStatus],
+              })
+            } catch (emailErr) {
+              console.warn(`[SaaS Dunning] Aviso enviando email de cobranza para ${tenant.id}:`, emailErr)
+            }
+          }
 
           // Registrar en auditoría
           try {

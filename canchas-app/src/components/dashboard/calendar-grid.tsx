@@ -29,7 +29,7 @@ import { createClient } from '@/lib/supabase/client'
 import { toast } from 'sonner'
 import type { BookingStatus } from '@/types/database'
 import { getVenueCourts, type VenueItem } from '@/config/venues-data'
-import { getCalendarBookings } from '@/actions/club.actions'
+import { getCalendarBookingsWithStatus } from '@/actions/club.actions'
 
 function getBookingLocalDate(startsAtIso?: string | null): string {
   if (!startsAtIso) return ''
@@ -701,8 +701,15 @@ export function CalendarGrid({
   }, [overrideVenue, courts])
 
   const [loadedBookings, setLoadedBookings] = useState<CalendarBooking[]>(initialBookings || [])
+  const [syncError, setSyncError] = useState(false)
   const isInitialMount = useRef(true)
   const prevDateRef = useRef<string>(initialDate)
+  const selectedDateRef = useRef<string>(selectedDate)
+  const fetchSeqRef = useRef(0)
+
+  useEffect(() => {
+    selectedDateRef.current = selectedDate
+  }, [selectedDate])
 
   // Pre-cargar la caché local con los datos provistos por el Server Component (0ms de latencia)
   const initialCachePrimed = useRef(false)
@@ -717,13 +724,18 @@ export function CalendarGrid({
     initialCachePrimed.current = true
   }
 
-  // Sincronizar si cambia initialBookings desde el servidor
+  // Sincronizar initialBookings solo si seguimos viendo la misma fecha inicial (evita pisar otra fecha tras router.refresh)
   useEffect(() => {
-    if (initialBookings && initialBookings.length > 0) {
+    if (selectedDate !== initialDate) return
+    if (Array.isArray(initialBookings)) {
+      clientBookingsCache.set(`${tenantId}_${initialDate}`, {
+        bookings: initialBookings,
+        timestamp: Date.now(),
+      })
       setLoadedBookings(initialBookings)
       saveOfflineScheduleSnapshot(selectedDate, tenantId, activeCourts, initialBookings)
     }
-  }, [initialBookings, selectedDate, tenantId, activeCourts])
+  }, [initialBookings, initialDate, selectedDate, tenantId, activeCourts])
 
   // Cargar turnos reales de la base de datos para la fecha seleccionada con caché local instantáneo (0ms)
   const fetchBookingsForDate = useCallback(async (dateToFetch: string, force = false) => {
@@ -734,37 +746,48 @@ export function CalendarGrid({
     }
     const cached = clientBookingsCache.get(cacheKey)
 
-    // SWR Instantáneo: Si existe en caché local (cualquier antigüedad), mostrar de inmediato (0ms de latencia visual)
+    // SWR Instantáneo: Si existe en caché local, mostrar de inmediato (0ms de latencia visual)
     if (!force && cached) {
       setLoadedBookings(cached.bookings)
     }
 
+    const requestSeq = ++fetchSeqRef.current
     try {
-      const fresh = await getCalendarBookings(tenantId, dateToFetch)
-      if (Array.isArray(fresh)) {
-        const bookingsList = fresh as CalendarBooking[]
-        clientBookingsCache.set(cacheKey, { bookings: bookingsList, timestamp: Date.now() })
-        setLoadedBookings(bookingsList)
-        saveOfflineScheduleSnapshot(dateToFetch, tenantId, activeCourts, bookingsList)
-        setOptimisticBookings((prev) =>
-          prev.filter(
-            (ob) =>
-              !bookingsList.some(
-                (b) =>
-                  b.id === ob.id ||
-                  (b.court_id === ob.court_id &&
-                    (b.starts_at === ob.starts_at ||
-                      formatTimeArgentina(b.starts_at) === formatTimeArgentina(ob.starts_at)))
-              )
-          )
-        )
-        setSelectedBooking((prev) => {
-          if (!prev) return null
-          const updated = bookingsList.find((b) => b.id === prev.id)
-          return updated || prev
-        })
+      const res = await getCalendarBookingsWithStatus(tenantId, dateToFetch)
+      if (requestSeq !== fetchSeqRef.current || selectedDateRef.current !== dateToFetch) {
+        return
       }
+      if (!res || !res.ok || !Array.isArray(res.bookings)) {
+        setSyncError(true)
+        return
+      }
+
+      setSyncError(false)
+      const bookingsList = res.bookings as CalendarBooking[]
+      clientBookingsCache.set(cacheKey, { bookings: bookingsList, timestamp: Date.now() })
+      setLoadedBookings(bookingsList)
+      saveOfflineScheduleSnapshot(dateToFetch, tenantId, activeCourts, bookingsList)
+      setOptimisticBookings((prev) =>
+        prev.filter(
+          (ob) =>
+            !bookingsList.some(
+              (b) =>
+                b.id === ob.id ||
+                (b.court_id === ob.court_id &&
+                  (b.starts_at === ob.starts_at ||
+                    formatTimeArgentina(b.starts_at) === formatTimeArgentina(ob.starts_at)))
+            )
+        )
+      )
+      setSelectedBooking((prev) => {
+        if (!prev) return null
+        const updated = bookingsList.find((b) => b.id === prev.id)
+        return updated || prev
+      })
     } catch (err) {
+      if (requestSeq === fetchSeqRef.current && selectedDateRef.current === dateToFetch) {
+        setSyncError(true)
+      }
       console.error('[CalendarGrid] Error fetching bookings:', err)
     }
   }, [tenantId, activeCourts])
@@ -819,11 +842,19 @@ export function CalendarGrid({
 
     // Sincronización silenciosa en segundo plano (sin parpadeo ni loaders que interrumpan al usuario)
     const silentSync = async () => {
+      const targetDate = selectedDate
+      const requestSeq = ++fetchSeqRef.current
       try {
-        const fresh = await getCalendarBookings(tenantId, selectedDate)
-        if (!isMounted || !Array.isArray(fresh)) return
-        const freshList = fresh as CalendarBooking[]
-        clientBookingsCache.set(`${tenantId}_${selectedDate}`, { bookings: freshList, timestamp: Date.now() })
+        const res = await getCalendarBookingsWithStatus(tenantId, targetDate)
+        if (!isMounted || requestSeq !== fetchSeqRef.current || selectedDateRef.current !== targetDate) return
+        if (!res || !res.ok || !Array.isArray(res.bookings)) {
+          setSyncError(true)
+          return
+        }
+
+        setSyncError(false)
+        const freshList = res.bookings as CalendarBooking[]
+        clientBookingsCache.set(`${tenantId}_${targetDate}`, { bookings: freshList, timestamp: Date.now() })
 
         setLoadedBookings((prev) => {
           const prevSig = prev.map(b => `${b.id}:${b.status}:${b.total_paid}:${b.balance_due}`).sort().join('|')
@@ -841,7 +872,7 @@ export function CalendarGrid({
             } else if (freshList.length < prev.length) {
               toast.info('Se ha cancelado o liberado un turno en la grilla.')
             }
-            saveOfflineScheduleSnapshot(selectedDate, tenantId, activeCourts, freshList)
+            saveOfflineScheduleSnapshot(targetDate, tenantId, activeCourts, freshList)
             return freshList
           }
           return prev
@@ -853,6 +884,9 @@ export function CalendarGrid({
           return updated || prev
         })
       } catch (err) {
+        if (isMounted && requestSeq === fetchSeqRef.current && selectedDateRef.current === targetDate) {
+          setSyncError(true)
+        }
         console.warn('[silentSync] Error al sincronizar:', err)
       }
     }
@@ -1268,6 +1302,23 @@ export function CalendarGrid({
         gridDensity={gridDensity}
         onChangeGridDensity={changeGridDensity}
       />
+
+      {/* Banner de aviso si hubo un microcorte de red al sincronizar (sin borrar la grilla visible) */}
+      {syncError && (
+        <div className="flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-500/35 text-xs text-amber-900 dark:text-amber-200 shadow-xs">
+          <span className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-amber-500 shrink-0" />
+            <span>Problema temporal de conexión al actualizar la grilla. Los turnos cargados siguen visibles.</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => fetchBookingsForDate(selectedDate, true)}
+            className="text-xs font-bold text-amber-800 dark:text-amber-300 hover:underline px-2 py-1 rounded-lg hover:bg-amber-100 dark:hover:bg-amber-900/40 shrink-0 cursor-pointer"
+          >
+            Reintentar
+          </button>
+        </div>
+      )}
 
       {/* Banner de búsqueda activa con botón para limpiar */}
       {searchFilter && (

@@ -211,12 +211,16 @@ export default function CantinaPage() {
     name: string
     category: string
     price: number
+    cost: number
     stock: number
+    min_stock_alert: number
   }>({
     name: '',
     category: 'BEBIDAS',
     price: 2500,
+    cost: 0,
     stock: 24,
+    min_stock_alert: 5,
   })
   const [productSaving, setProductSaving] = useState(false)
 
@@ -225,8 +229,11 @@ export default function CantinaPage() {
     const totalProducts = products.length
     const totalUnits = products.reduce((acc, p) => acc + (p.stock || 0), 0)
     const totalValuation = products.reduce((acc, p) => acc + (p.price * (p.stock || 0)), 0)
-    const lowStockCount = products.filter(p => (p.stock || 0) < 10).length
-    return { totalProducts, totalUnits, totalValuation, lowStockCount }
+    const totalCostValuation = products.reduce((acc, p) => acc + ((p.cost || 0) * (p.stock || 0)), 0)
+    const potentialProfit = Math.max(0, totalValuation - totalCostValuation)
+    const hasCosts = products.some(p => (p.cost || 0) > 0)
+    const lowStockCount = products.filter(p => (p.stock || 0) <= (p.min_stock_alert ?? 5)).length
+    return { totalProducts, totalUnits, totalValuation, totalCostValuation, potentialProfit, hasCosts, lowStockCount }
   }, [products])
 
   // Carga de Cuentas Corrientes
@@ -676,7 +683,9 @@ export default function CantinaPage() {
       name: '',
       category: categories[0]?.id || 'BEBIDAS',
       price: 2500,
+      cost: 0,
       stock: 24,
+      min_stock_alert: 5,
     })
     setIsProductModalOpen(true)
   }
@@ -688,7 +697,9 @@ export default function CantinaPage() {
       name: product.name,
       category: product.category,
       price: product.price,
+      cost: product.cost ?? 0,
       stock: product.stock,
+      min_stock_alert: product.min_stock_alert ?? 5,
     })
     setIsProductModalOpen(true)
   }
@@ -716,7 +727,9 @@ export default function CantinaPage() {
         name: productForm.name.trim(),
         category: productForm.category,
         price: effectivePrice,
+        cost: Math.max(0, Number(productForm.cost) || 0),
         stock: Math.max(0, Number(productForm.stock)),
+        min_stock_alert: Math.max(0, Math.round(Number(productForm.min_stock_alert) ?? 5)),
         is_active: true,
       }
 
@@ -1640,8 +1653,13 @@ export default function CantinaPage() {
                   <DollarSign className="w-4 h-4" />
                 </div>
               </div>
-              <div className="mt-2 flex items-baseline gap-1">
+              <div className="mt-2 flex flex-col gap-0.5">
                 <span className="text-xl font-black text-emerald-400 font-mono">{formatARS(inventoryStats.totalValuation)}</span>
+                {inventoryStats.hasCosts && (
+                  <span className="text-[11px] text-slate-400">
+                    Margen est.: <strong className="text-emerald-300 font-mono">+{formatARS(inventoryStats.potentialProfit)}</strong>
+                  </span>
+                )}
               </div>
             </Card>
 
@@ -1654,7 +1672,7 @@ export default function CantinaPage() {
                 <span className={`text-[11px] font-semibold uppercase tracking-wider ${
                   inventoryStats.lowStockCount > 0 ? 'text-amber-400 font-bold' : 'text-slate-400'
                 }`}>
-                  Stock Crítico (&lt;10 u.)
+                  Stock Crítico (por umbral)
                 </span>
                 <div className={`w-8 h-8 rounded-xl flex items-center justify-center ${
                   inventoryStats.lowStockCount > 0 
@@ -1789,8 +1807,12 @@ export default function CantinaPage() {
                   </thead>
                   <tbody className="divide-y divide-slate-800/60">
                     {filteredProducts.map((p) => {
+                      const threshold = p.min_stock_alert ?? 5
                       const isOutOfStock = p.stock <= 0
-                      const isLowStock = p.stock > 0 && p.stock < 10
+                      const isLowStock = p.stock > 0 && p.stock <= threshold
+                      const unitCost = p.cost ?? 0
+                      const unitMargin = unitCost > 0 ? p.price - unitCost : 0
+                      const marginPct = unitCost > 0 && p.price > 0 ? Math.round((unitMargin / p.price) * 100) : 0
                       return (
                         <tr key={p.id} className="hover:bg-slate-800/40 transition-colors">
                           {/* Producto */}
@@ -1801,7 +1823,9 @@ export default function CantinaPage() {
                               </div>
                               <div>
                                 <div className="font-bold text-slate-100 text-xs">{p.name}</div>
-                                <div className="text-[10px] text-slate-500 font-mono">ID: {p.id}</div>
+                                <div className="text-[10px] text-slate-500 font-mono">
+                                  ID: {p.id} · Mín: {threshold} u.
+                                </div>
                               </div>
                             </div>
                           </td>
@@ -1813,9 +1837,16 @@ export default function CantinaPage() {
                             </Badge>
                           </td>
 
-                          {/* Precio */}
-                          <td className="p-3.5 font-extrabold text-emerald-400 font-mono text-sm">
-                            {formatARS(p.price)}
+                          {/* Precio y Margen */}
+                          <td className="p-3.5">
+                            <div className="font-extrabold text-emerald-400 font-mono text-sm">
+                              {formatARS(p.price)}
+                            </div>
+                            {unitCost > 0 && (
+                              <div className="text-[10px] text-slate-400 font-mono">
+                                Costo {formatARS(unitCost)} · +{formatARS(unitMargin)} ({marginPct}%)
+                              </div>
+                            )}
                           </td>
 
                           {/* Stock & Estado */}
@@ -2765,6 +2796,43 @@ export default function CantinaPage() {
                     El precio de venta solo puede ser modificado por el dueño del club.
                   </p>
                 )}
+              </div>
+            </div>
+
+            {/* Costo unitario y Alerta de stock mínimo */}
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-1">
+                  <label className="text-xs font-semibold text-slate-300 block">Costo unitario ($ ARS)</label>
+                  {productForm.price > 0 && productForm.cost > 0 && (
+                    <span className="text-[10px] font-mono font-bold text-emerald-400 bg-emerald-500/10 border border-emerald-500/25 px-1.5 py-0.5 rounded-md">
+                      +{formatARS(productForm.price - productForm.cost)} ({Math.round(((productForm.price - productForm.cost) / productForm.price) * 100)}%)
+                    </span>
+                  )}
+                </div>
+                <Input
+                  type="number"
+                  min="0"
+                  step="any"
+                  placeholder="0"
+                  value={productForm.cost || ''}
+                  onChange={(e) => setProductForm(prev => ({ ...prev, cost: Math.max(0, parseFloat(e.target.value) || 0) }))}
+                  className="bg-slate-950 border-slate-800 text-white text-xs rounded-xl h-10 font-mono"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-slate-300 block">
+                  Alerta stock mínimo (unidades)
+                </label>
+                <Input
+                  type="number"
+                  min="0"
+                  placeholder="5"
+                  value={productForm.min_stock_alert}
+                  onChange={(e) => setProductForm(prev => ({ ...prev, min_stock_alert: Math.max(0, parseInt(e.target.value) || 0) }))}
+                  className="bg-slate-950 border-slate-800 text-white text-xs rounded-xl h-10 font-mono"
+                />
               </div>
             </div>
 

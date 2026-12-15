@@ -214,7 +214,11 @@ export function DashboardLayoutClient({
   ]
 
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-slate-100 relative transition-colors duration-200">
+    <div className="flex h-screen w-full overflow-hidden bg-slate-50 dark:bg-[#060911] text-slate-900 dark:text-slate-100 relative transition-colors duration-200">
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-x-0 top-0 h-72 bg-linear-to-b from-emerald-500/[0.07] via-lime-400/[0.02] to-transparent dark:block hidden z-0"
+      />
       <NavigationProgressBar />
       {/* ─── 1. SIDEBAR DESKTOP ─── */}
       <div 
@@ -253,7 +257,7 @@ export function DashboardLayoutClient({
           {/* Panel deslizante lateral */}
           <div
             className={cn(
-              'fixed inset-y-0 left-0 z-50 w-72 max-w-[85vw] bg-white dark:bg-[#0B0F19] border-r border-slate-200/90 dark:border-white/[0.08] shadow-2xl transition-transform duration-300 ease-out md:hidden flex flex-col',
+              'fixed inset-y-0 left-0 z-50 w-72 max-w-[85vw] bg-white dark:bg-[#070B14] border-r border-slate-200/90 dark:border-white/[0.08] shadow-2xl transition-transform duration-300 ease-out md:hidden flex flex-col',
               mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
             )}
           >
@@ -308,7 +312,7 @@ export function DashboardLayoutClient({
           />
         )}
 
-        <main className="flex-1 overflow-y-auto overscroll-contain p-3 sm:p-4 lg:p-5 pb-20 md:pb-6 bg-slate-50/60 dark:bg-[#0B0F19] custom-scrollbar relative transition-colors duration-200">
+        <main className="flex-1 overflow-y-auto overscroll-contain p-3 sm:p-4 lg:p-5 pb-20 md:pb-6 bg-slate-50/70 dark:bg-[#060911] stadium-spotlight custom-scrollbar relative transition-colors duration-200">
           {/* Banner visual prominente de 15 Días de Prueba Gratuita */}
           {isTrial && !isStaff && (
             <TrialBanner
@@ -386,7 +390,7 @@ export function DashboardLayoutClient({
 
         {/* ─── 4. BARRA DE NAVEGACIÓN INFERIOR (BOTTOM BAR) PARA CELULARES ─── */}
         <nav 
-          className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-[#090e1a]/95 backdrop-blur-xl border-t border-slate-200/90 dark:border-slate-800/80 px-2 pt-1.5 flex items-center justify-around shadow-lg select-none"
+          className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-[#070B14]/95 backdrop-blur-xl border-t border-slate-200/90 dark:border-white/[0.08] px-2 pt-1.5 flex items-center justify-around shadow-lg select-none"
           style={{ paddingBottom: 'max(6px, env(safe-area-inset-bottom))' }}
           aria-label="Navegación inferior móvil"
         >
@@ -402,15 +406,15 @@ export function DashboardLayoutClient({
                   href={item.href}
                   prefetch={true}
                   className={cn(
-                    'flex flex-col items-center justify-center py-1 px-2.5 rounded-xl transition-all duration-150 min-w-14',
+                    'flex flex-col items-center justify-center py-1 px-2.5 rounded-xl transition-all duration-150 min-w-14 min-h-11',
                     isActiveRoute
-                      ? 'text-emerald-700 dark:text-emerald-400 font-bold'
+                      ? 'text-emerald-700 dark:text-lime-300 font-bold'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                   )}
                 >
                   <div className={cn(
                     'p-1 rounded-lg transition-colors',
-                    isActiveRoute ? 'bg-emerald-500/15' : 'bg-transparent'
+                    isActiveRoute ? 'bg-emerald-500/15 dark:bg-lime-400/15' : 'bg-transparent'
                   )}>
                     <Icon className="w-5 h-5" />
                   </div>
@@ -425,13 +429,13 @@ export function DashboardLayoutClient({
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="flex flex-col items-center justify-center py-1 px-2.5 rounded-xl text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 transition-all duration-150 min-w-14 cursor-pointer"
+              className="flex flex-col items-center justify-center py-1 px-2.5 rounded-xl text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 transition-all duration-150 min-w-14 min-h-11 cursor-pointer"
               aria-label="Ver todas las opciones"
             >
-              <div className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-900">
-                <Menu className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
+              <div className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-white/[0.06]">
+                <Menu className="w-5 h-5 text-emerald-600 dark:text-lime-400" />
               </div>
-              <span className="text-[10px] tracking-tight mt-0.5 text-indigo-600 dark:text-indigo-400 font-bold">
+              <span className="text-[10px] tracking-tight mt-0.5 text-emerald-700 dark:text-lime-300 font-bold">
                 Más
               </span>
             </button>

@@ -309,62 +309,62 @@ export function LiveComplexPanel({
     <div className="space-y-4">
       {/* 4 KPIs Operativos */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <Card className="p-3.5 rounded-2xl bg-slate-900/90 border-slate-800">
+        <Card className="p-3.5 rounded-2xl bg-white/95 dark:bg-[#0C1220] border-slate-200/90 dark:border-white/[0.08] shadow-xs dark:shadow-lg dark:shadow-black/30">
           <div className="flex items-center justify-between">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
               Canchas en juego
             </span>
-            <Activity className="w-4 h-4 text-emerald-400" />
+            <Activity className="w-4 h-4 text-emerald-600 dark:text-lime-400" />
           </div>
-          <div className="mt-1.5 text-xl font-black text-white">
+          <div className="mt-1.5 font-display text-xl font-black text-slate-900 dark:text-white tabular-nums">
             {kpis.inPlayCount} <span className="text-sm font-semibold text-slate-400">de {kpis.totalCourts}</span>
           </div>
-          <p className="text-[11px] text-slate-400 truncate mt-0.5">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
             {kpis.inPlayNames || 'Todas disponibles ahora'}
           </p>
         </Card>
 
-        <Card className="p-3.5 rounded-2xl bg-slate-900/90 border-slate-800">
+        <Card className="p-3.5 rounded-2xl bg-white/95 dark:bg-[#0C1220] border-slate-200/90 dark:border-white/[0.08] shadow-xs dark:shadow-lg dark:shadow-black/30">
           <div className="flex items-center justify-between">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
               Turnos que faltan hoy
             </span>
-            <Clock className="w-4 h-4 text-sky-400" />
+            <Clock className="w-4 h-4 text-sky-600 dark:text-sky-400" />
           </div>
-          <div className="mt-1.5 text-xl font-black text-white">
+          <div className="mt-1.5 font-display text-xl font-black text-slate-900 dark:text-white tabular-nums">
             {kpis.remainingToday}
           </div>
-          <p className="text-[11px] text-slate-400 truncate mt-0.5">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
             {kpis.nextStartTime ? `Próximo: ${kpis.nextStartTime} hs` : 'Sin turnos pendientes hoy'}
           </p>
         </Card>
 
-        <Card className="p-3.5 rounded-2xl bg-amber-950/30 border-amber-500/35">
+        <Card className="p-3.5 rounded-2xl bg-amber-50/80 dark:bg-[#141008]/95 border-amber-300/90 dark:border-amber-500/35 shadow-xs dark:shadow-lg dark:shadow-black/30">
           <div className="flex items-center justify-between">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
               Por cobrar en mostrador
             </span>
-            <DollarSign className="w-4 h-4 text-amber-400" />
+            <DollarSign className="w-4 h-4 text-amber-600 dark:text-amber-400" />
           </div>
-          <div className="mt-1.5 text-xl font-black text-amber-300 font-mono">
+          <div className="mt-1.5 text-xl font-black text-amber-900 dark:text-amber-300 font-mono tabular-nums">
             {formatARS(kpis.balancePendingArs)}
           </div>
-          <p className="text-[11px] text-amber-200/70 truncate mt-0.5">
+          <p className="text-[11px] text-amber-700/80 dark:text-amber-200/70 truncate mt-0.5">
             Saldo pendiente de turnos del día
           </p>
         </Card>
 
-        <Card className="p-3.5 rounded-2xl bg-slate-900/90 border-slate-800">
+        <Card className="p-3.5 rounded-2xl bg-white/95 dark:bg-[#0C1220] border-slate-200/90 dark:border-white/[0.08] shadow-xs dark:shadow-lg dark:shadow-black/30">
           <div className="flex items-center justify-between">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
               Ocupación Prime (18 a 24)
             </span>
-            <Flame className="w-4 h-4 text-orange-400" />
+            <Flame className="w-4 h-4 text-orange-500 dark:text-orange-400" />
           </div>
-          <div className="mt-1.5 text-xl font-black text-emerald-400">
+          <div className="mt-1.5 font-display text-xl font-black text-emerald-700 dark:text-lime-300 tabular-nums">
             {kpis.primeOccupancyPct}%
           </div>
-          <p className="text-[11px] text-slate-400 truncate mt-0.5">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
             Franja horaria de mayor facturación
           </p>
         </Card>
@@ -388,24 +388,24 @@ export function LiveComplexPanel({
         </div>
 
         {/* Panel de Acciones Rápidas de la Cancha Seleccionada */}
-        <div className="lg:col-span-5 rounded-2xl border border-slate-800 bg-slate-900/95 p-4 space-y-3.5 min-w-0">
+        <div className="lg:col-span-5 rounded-2xl border border-slate-200/90 dark:border-white/[0.08] bg-white/95 dark:bg-[#0C1220] p-4 space-y-3.5 min-w-0 shadow-xs dark:shadow-xl dark:shadow-black/30">
           {inspectedCourt ? (
             <>
-              <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-800">
+              <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-200/80 dark:border-white/[0.08]">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <h4 className="text-base font-black text-white truncate">{inspectedCourt.name}</h4>
+                    <h4 className="font-display text-base font-black text-slate-900 dark:text-white truncate">{inspectedCourt.name}</h4>
                     <Badge
                       className={
                         isInspectedCourtCurrentlyFree
-                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 text-[10px]'
-                          : 'bg-amber-500/20 text-amber-300 border-amber-500/40 text-[10px]'
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35 text-[10px]'
+                          : 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35 text-[10px]'
                       }
                     >
                       {isInspectedCourtCurrentlyFree ? `Libre (${inspectTime})` : `En juego (${inspectTime})`}
                     </Badge>
                   </div>
-                  <p className="text-[11px] text-slate-400 mt-0.5">
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                     {inspectedCourtBookings.length} {inspectedCourtBookings.length === 1 ? 'turno hoy' : 'turnos hoy'}
                   </p>
                 </div>
@@ -415,9 +415,9 @@ export function LiveComplexPanel({
                   size="sm"
                   variant="outline"
                   onClick={() => onOpenQuickBook(inspectedCourt.id, inspectTime)}
-                  className="h-8 text-xs rounded-xl border-slate-700 bg-slate-950 text-slate-200 hover:text-white gap-1 shrink-0 cursor-pointer"
+                  className="h-8 text-xs rounded-xl border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#080D18] text-slate-700 dark:text-slate-200 hover:text-slate-900 dark:hover:text-white gap-1 shrink-0 cursor-pointer"
                 >
-                  <Plus className="w-3.5 h-3.5 text-emerald-400" />
+                  <Plus className="w-3.5 h-3.5 text-emerald-600 dark:text-lime-400" />
                   <span>Agendar</span>
                 </Button>
               </div>
@@ -428,7 +428,7 @@ export function LiveComplexPanel({
                   type="button"
                   disabled={walkInLoading}
                   onClick={handleWalkInNow}
-                  className="w-full h-11 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs gap-2 shadow-lg shadow-emerald-950/40 cursor-pointer"
+                  className="w-full h-11 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white dark:bg-lime-400 dark:hover:bg-lime-300 dark:text-slate-950 font-black text-xs gap-2 shadow-sm dark:shadow-[0_0_20px_rgba(212,255,0,0.16)] cursor-pointer"
                 >
                   {walkInLoading ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
@@ -442,7 +442,7 @@ export function LiveComplexPanel({
               {/* Lista de turnos de esta cancha con cobro 1-toque */}
               <div className="space-y-2 max-h-96 overflow-y-auto pr-0.5">
                 {inspectedCourtBookings.length === 0 ? (
-                  <div className="py-8 text-center text-xs text-slate-400 bg-slate-950/60 rounded-xl border border-dashed border-slate-800">
+                  <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-[#080D18] rounded-xl border border-dashed border-slate-200 dark:border-white/[0.08]">
                     Sin reservas registradas para {inspectedCourt.name} en esta fecha.
                   </div>
                 ) : (
@@ -461,7 +461,7 @@ export function LiveComplexPanel({
                     return (
                       <div
                         key={b.id}
-                        className="p-3 rounded-xl bg-slate-950/85 border border-slate-800 hover:border-slate-700 transition-colors space-y-2"
+                        className="p-3 rounded-xl bg-slate-50/90 dark:bg-[#080D18] border border-slate-200/90 dark:border-white/[0.08] hover:border-slate-300 dark:hover:border-white/[0.16] transition-colors space-y-2"
                       >
                         <div className="flex items-start justify-between gap-2">
                           <button
@@ -470,25 +470,25 @@ export function LiveComplexPanel({
                             className="text-left min-w-0 flex-1 cursor-pointer"
                           >
                             <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="text-xs font-mono font-bold text-emerald-400">
+                              <span className="text-xs font-mono font-bold text-emerald-700 dark:text-lime-300 tabular-nums">
                                 {startT}–{endT}
                               </span>
-                              <span className="text-xs font-extrabold text-white truncate">
+                              <span className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
                                 {b.customer_name}
                               </span>
                               {isAbono && (
-                                <Badge className="bg-purple-500/20 text-purple-300 border-purple-500/30 text-[9px] px-1.5 py-0">
+                                <Badge className="bg-purple-500/15 text-purple-800 dark:text-purple-300 border-purple-500/30 text-[9px] px-1.5 py-0">
                                   Fijo
                                 </Badge>
                               )}
                               {faltanMatch && (
-                                <Badge className="bg-sky-500/20 text-sky-300 border-sky-500/30 text-[9px] px-1.5 py-0 gap-0.5">
+                                <Badge className="bg-sky-500/15 text-sky-800 dark:text-sky-300 border-sky-500/30 text-[9px] px-1.5 py-0 gap-0.5">
                                   <UserPlus className="w-2.5 h-2.5" />
                                   Faltan {faltanMatch[1]}
                                 </Badge>
                               )}
                             </div>
-                            <span className="text-[11px] text-slate-400 font-mono">
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                               Total {formatARS(b.total_amount_ars)}
                               {b.deposit_amount_ars > 0 ? ` · Seña ${formatARS(b.deposit_amount_ars)}` : ''}
                             </span>
@@ -500,7 +500,7 @@ export function LiveComplexPanel({
                               size="sm"
                               disabled={isSettling}
                               onClick={() => setSettleMethodPickId(isPicking ? null : b.id)}
-                              className="h-8 px-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] shrink-0 cursor-pointer"
+                              className="h-8 px-2.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white dark:bg-amber-400 dark:hover:bg-amber-300 dark:text-slate-950 font-black text-[11px] shrink-0 cursor-pointer tabular-nums"
                             >
                               {isSettling ? (
                                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -509,7 +509,7 @@ export function LiveComplexPanel({
                               )}
                             </Button>
                           ) : (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-400 shrink-0">
+                            <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-400 shrink-0">
                               <CheckCircle2 className="w-3.5 h-3.5" />
                               {isAbono ? 'Abono' : 'Pago'}
                             </span>
@@ -517,7 +517,7 @@ export function LiveComplexPanel({
                         </div>
 
                         {isPicking && !isAbono && b.balance_due > 0 && (
-                          <div className="pt-2 border-t border-slate-800/80 flex items-center gap-1.5 flex-wrap">
+                          <div className="pt-2 border-t border-slate-200/80 dark:border-white/[0.08] flex items-center gap-1.5 flex-wrap">
                             <span className="text-[10px] text-slate-400 mr-1">Medio:</span>
                             <Button
                               type="button"

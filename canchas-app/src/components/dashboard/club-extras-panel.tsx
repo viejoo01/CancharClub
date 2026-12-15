@@ -156,11 +156,11 @@ export function ClubExtrasPanel({ tenantId, isOwner }: ClubExtrasPanelProps) {
   }
 
   return (
-    <Card className="bg-slate-900/70 border-slate-800 rounded-2xl">
+    <Card className="bg-[#0C1220] border-white/[0.08] rounded-2xl">
       <CardHeader className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4">
         <div className="space-y-1">
-          <CardTitle className="text-base font-bold text-white flex items-center gap-2">
-            <Package className="w-4 h-4 text-emerald-400" />
+          <CardTitle className="font-display text-base font-bold text-white flex items-center gap-2">
+            <Package className="w-4 h-4 text-lime-400" />
             <span>Extras y Alquiler de Equipamiento</span>
           </CardTitle>
           <CardDescription className="text-xs text-slate-400">
@@ -173,7 +173,7 @@ export function ClubExtrasPanel({ tenantId, isOwner }: ClubExtrasPanelProps) {
             type="button"
             size="sm"
             onClick={() => openCreateModal()}
-            className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs rounded-xl gap-1.5 h-9 shrink-0 cursor-pointer"
+            className="bg-emerald-600 hover:bg-emerald-500 text-white dark:bg-lime-400 dark:hover:bg-lime-300 dark:text-slate-950 font-black text-xs rounded-xl gap-1.5 h-9 shrink-0 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>Nuevo Extra</span>
@@ -220,7 +220,7 @@ export function ClubExtrasPanel({ tenantId, isOwner }: ClubExtrasPanelProps) {
               <div
                 key={ex.id}
                 className={`p-3.5 rounded-xl border flex items-center justify-between gap-3 ${
-                  ex.isActive ? 'bg-slate-950/70 border-slate-800' : 'bg-slate-950/40 border-slate-800/60 opacity-65'
+                  ex.isActive ? 'bg-[#080D18] border-white/[0.08]' : 'bg-[#080D18]/50 border-white/[0.05] opacity-65'
                 }`}
               >
                 <div className="space-y-1 min-w-0">

@@ -104,7 +104,7 @@ export function Header({
   }
 
   return (
-    <header className="h-16 shrink-0 flex items-center justify-between px-3 sm:px-6 border-b border-slate-200/80 dark:border-white/[0.08] bg-white/90 dark:bg-[#0B0F19]/90 backdrop-blur-md shadow-2xs relative z-40 transition-colors">
+    <header className="h-16 shrink-0 flex items-center justify-between px-3 sm:px-6 border-b border-slate-200/80 dark:border-white/[0.07] bg-white/90 dark:bg-[#070B14]/90 backdrop-blur-xl shadow-2xs relative z-40 transition-colors">
       <div className="flex items-center gap-2.5 sm:gap-4 min-w-0">
         {/* Botón menú hamburguesa para celulares */}
         {onToggleMobileMenu && (
@@ -135,7 +135,7 @@ export function Header({
           </button>
         )}
 
-        <h1 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white hidden xl:block tracking-tight shrink-0">
+        <h1 className="font-display text-sm sm:text-base font-bold text-slate-900 dark:text-white hidden xl:block tracking-tight shrink-0">
           Gestión Operativa
         </h1>
 
@@ -198,7 +198,7 @@ export function Header({
             value={searchQuery}
             onChange={(e) => handleSearchChange(e.target.value)}
             placeholder="Buscar turno o cliente..."
-            className="w-full pl-8 pr-12 py-1.5 text-xs rounded-xl bg-slate-100/80 dark:bg-[#111827]/80 border border-slate-200/80 dark:border-white/[0.08] text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-hidden focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-500/60 transition-all shadow-2xs"
+            className="w-full pl-8 pr-12 py-1.5 text-xs rounded-xl bg-slate-100/80 dark:bg-[#0C1220] border border-slate-200/90 dark:border-white/[0.09] text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-hidden focus:ring-2 focus:ring-emerald-500/25 dark:focus:ring-lime-400/25 focus:border-emerald-500/60 dark:focus:border-lime-400/60 transition-all shadow-2xs"
           />
           {searchQuery ? (
             <button
@@ -218,20 +218,20 @@ export function Header({
 
       <div className="flex items-center gap-2 sm:gap-3 shrink-0">
         {/* Live Status Badge */}
-        <div className="hidden xl:flex items-center gap-2 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 select-none shadow-2xs">
-          <span className="w-2 h-2 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.8)] animate-pulse" />
+        <div className="hidden xl:flex items-center gap-2 px-2.5 py-1 rounded-full bg-emerald-500/10 dark:bg-lime-400/10 border border-emerald-500/20 dark:border-lime-400/25 text-[11px] font-bold text-emerald-700 dark:text-lime-300 select-none shadow-2xs">
+          <span className="w-2 h-2 rounded-full bg-emerald-500 dark:bg-lime-400 shadow-[0_0_8px_rgba(16,185,129,0.8)] animate-pulse" />
           <span>ONLINE</span>
         </div>
 
         <Button
           onClick={handleTriggerQuickBook}
           size="sm"
-          className="bg-linear-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-semibold shadow-sm hover:shadow-md hover:shadow-emerald-500/20 gap-1.5 cursor-pointer rounded-xl text-xs h-9 px-3.5 transition-all duration-150 active:scale-95"
+          className="bg-emerald-600 hover:bg-emerald-500 text-white dark:bg-lime-400 dark:hover:bg-lime-300 dark:text-slate-950 font-black shadow-sm dark:shadow-[0_0_18px_rgba(212,255,0,0.18)] gap-1.5 cursor-pointer rounded-xl text-xs h-9 px-3 sm:px-3.5 transition-all duration-150 active:scale-95"
           title="Crear nueva reserva manual (Atajo: tecla N)"
         >
-          <Plus className="w-4 h-4 stroke-[2.5]" />
+          <Plus className="w-4 h-4 stroke-[2.75]" />
           <span>Nuevo Turno</span>
-          <kbd className="hidden sm:inline-flex ml-0.5 px-1 py-0.2 rounded bg-white/20 text-white text-[9px] font-mono">N</kbd>
+          <kbd className="hidden sm:inline-flex ml-0.5 px-1 py-0.2 rounded bg-white/20 dark:bg-slate-950/15 text-white dark:text-slate-950 text-[9px] font-mono">N</kbd>
         </Button>
 
         <NotificationsDropdown tenantId={tenantId} />

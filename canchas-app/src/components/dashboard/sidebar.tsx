@@ -31,7 +31,8 @@ import {
   ChevronDown,
   Smartphone,
   PanelLeftClose,
-  Loader2
+  Loader2,
+  Plus
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { SAAS_PLANS, type SaaSPlanId, type SaaSFeatureKey } from '@/config/saas-plans'
@@ -421,18 +422,18 @@ export function Sidebar({
   return (
     <aside 
       className={cn(
-        "flex flex-col bg-white dark:bg-[#0B0F19] select-none transition-colors duration-200",
-        isMobile ? "w-full h-full" : "w-64 shrink-0 border-r border-slate-200/80 dark:border-white/[0.08]"
+        "flex flex-col bg-white dark:bg-[#070B14] select-none transition-colors duration-200",
+        isMobile ? "w-full h-full" : "w-64 shrink-0 border-r border-slate-200/80 dark:border-white/[0.07]"
       )}
     >
       {/* Brand Header */}
-      <div className="h-16 flex items-center justify-between px-5 border-b border-slate-200/80 dark:border-white/[0.08] bg-slate-50/60 dark:bg-[#0B0F19]">
+      <div className="h-16 flex items-center justify-between px-4 border-b border-slate-200/80 dark:border-white/[0.07] bg-slate-50/70 dark:bg-[#070B14]">
         <div className="flex items-center gap-3 overflow-hidden">
-          <div className="w-9 h-9 shrink-0 rounded-xl bg-linear-to-tr from-emerald-600 to-teal-400 flex items-center justify-center shadow-md shadow-emerald-600/20 dark:shadow-emerald-950/40">
-            <Trophy className="w-5 h-5 text-white" />
+          <div className="w-9 h-9 shrink-0 rounded-xl bg-linear-to-tr from-emerald-600 via-emerald-500 to-lime-400 flex items-center justify-center shadow-md shadow-emerald-600/20 dark:shadow-[0_0_16px_rgba(16,185,129,0.25)]">
+            <Trophy className="w-4.5 h-4.5 text-slate-950" />
           </div>
           <div className="flex flex-col overflow-hidden">
-            <span className="font-bold text-sm text-slate-900 dark:text-white truncate tracking-tight">
+            <span className="font-display font-bold text-sm text-slate-900 dark:text-white truncate tracking-tight">
               {tenantName}
             </span>
             {isStaff ? (
@@ -482,7 +483,28 @@ export function Sidebar({
       </div>
 
       {/* Navigation */}
-      <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto custom-scrollbar">
+      <nav className="flex-1 px-3 py-3.5 space-y-1 overflow-y-auto custom-scrollbar">
+        {isActive && (
+          <button
+            type="button"
+            onClick={() => {
+              onClose?.()
+              if (pathname !== '/dashboard') {
+                router.push('/dashboard')
+                setTimeout(() => {
+                  window.dispatchEvent(new CustomEvent('open-quick-booking-modal'))
+                }, 260)
+              } else {
+                window.dispatchEvent(new CustomEvent('open-quick-booking-modal'))
+              }
+            }}
+            className="w-full mb-3 flex items-center justify-center gap-2 rounded-xl py-2.5 px-3 text-xs font-black bg-emerald-600 hover:bg-emerald-500 text-white dark:bg-lime-400 dark:hover:bg-lime-300 dark:text-slate-950 shadow-sm dark:shadow-[0_0_20px_rgba(212,255,0,0.16)] transition-all active:scale-[0.98] cursor-pointer"
+          >
+            <Plus className="w-4 h-4 stroke-[2.75]" />
+            <span>Nuevo Turno</span>
+          </button>
+        )}
+
         {isTrial && !isStaff && (
           <Link
             href="/dashboard/plan"
@@ -578,20 +600,26 @@ export function Sidebar({
                         }}
                         prefetch={true}
                         className={cn(
-                          'flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all duration-150',
+                          'relative flex items-center justify-between px-2.5 py-2 rounded-xl text-xs font-semibold transition-all duration-150',
                           isActive_item
-                            ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 shadow-2xs font-bold'
+                            ? 'bg-emerald-500/12 text-emerald-800 dark:bg-white/[0.07] dark:text-white border border-emerald-500/25 dark:border-white/[0.12] shadow-2xs font-bold'
                             : isNavigatingThis
-                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 animate-pulse font-bold'
-                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/70 dark:hover:bg-white/[0.04]'
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-lime-300 border border-emerald-500/30 animate-pulse font-bold'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/80 dark:hover:bg-white/[0.04]'
                         )}
                       >
+                        {isActive_item && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r-full bg-emerald-600 dark:bg-lime-400"
+                          />
+                        )}
                         <div className="flex items-center gap-2.5 min-w-0">
-                          <Icon className={cn('w-4 h-4 shrink-0', isActive_item || isNavigatingThis ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400')} />
+                          <Icon className={cn('w-4 h-4 shrink-0', isActive_item || isNavigatingThis ? 'text-emerald-600 dark:text-lime-400' : 'text-slate-500 dark:text-slate-400')} />
                           <span className="truncate">{item.title}</span>
                         </div>
                         {isNavigatingThis && (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600 dark:text-emerald-400 shrink-0 ml-1.5" />
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600 dark:text-lime-400 shrink-0 ml-1.5" />
                         )}
                       </Link>
                     )
@@ -643,7 +671,7 @@ export function Sidebar({
       </nav>
 
       {/* Footer Acciones de Usuario (Redes Sociales, Cambiar Contraseña y Cerrar Sesión) */}
-      <div className="p-3 border-t border-slate-200/80 dark:border-white/[0.08] bg-slate-50/60 dark:bg-[#0B0F19] space-y-1">
+      <div className="p-3 border-t border-slate-200/80 dark:border-white/[0.07] bg-slate-50/70 dark:bg-[#060911] space-y-1">
         <button
           type="button"
           onClick={() => {

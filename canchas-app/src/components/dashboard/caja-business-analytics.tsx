@@ -32,67 +32,67 @@ export function CajaBusinessAnalytics({ tenantId }: CajaBusinessAnalyticsProps) 
   const maxDailyRev = Math.max(1, ...analytics.dailyRevenue.map((d) => d.revenueArs))
 
   return (
-    <div className="space-y-4 pt-4 border-t border-slate-800/90">
+    <div className="space-y-4 pt-4 border-t border-slate-200/80 dark:border-white/[0.08]">
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div>
-          <h3 className="text-sm sm:text-base font-black text-white flex items-center gap-2">
-            <BarChart3 className="w-4 h-4 text-emerald-400" />
+          <h3 className="font-display text-sm sm:text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
+            <BarChart3 className="w-4 h-4 text-emerald-600 dark:text-lime-400" />
             <span>Inteligencia de Ingresos (Últimos 14 días)</span>
           </h3>
-          <p className="text-xs text-slate-400">
+          <p className="text-xs text-slate-500 dark:text-slate-400">
             Ingresos por día, rendimiento por cancha, canales de reserva y protección por señas retenidas.
           </p>
         </div>
-        <Badge className="bg-emerald-500/15 text-emerald-300 border-emerald-500/30 font-mono text-xs">
+        <Badge className="bg-emerald-500/15 text-emerald-800 dark:text-lime-300 border-emerald-500/30 dark:border-lime-400/25 font-mono text-xs tabular-nums">
           14d: {formatARS(analytics.total14DaysArs)} ({analytics.totalBookings14Days} turnos)
         </Badge>
       </div>
 
       {/* KPIs de Extras + No Vinieron (Señas retenidas sin reembolso automático) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <Card className="p-4 rounded-2xl bg-slate-900/80 border-slate-800">
+        <Card className="p-4 rounded-2xl bg-white dark:bg-[#0C1220] border-slate-200/90 dark:border-white/[0.08] shadow-xs">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
               Extras / Alquiler (14 días)
             </span>
-            <Package className="w-4 h-4 text-sky-400" />
+            <Package className="w-4 h-4 text-sky-600 dark:text-sky-400" />
           </div>
-          <div className="mt-1.5 text-xl font-black text-sky-300 font-mono">
+          <div className="mt-1.5 text-xl font-black text-sky-700 dark:text-sky-300 font-mono tabular-nums">
             {formatARS(analytics.extrasRevenueArs)}
           </div>
-          <p className="text-[11px] text-slate-400 mt-0.5">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
             Paletas, pelotas y pecheras sumadas al reservar online
           </p>
         </Card>
 
-        <Card className="p-4 rounded-2xl bg-amber-950/20 border-amber-500/30">
+        <Card className="p-4 rounded-2xl bg-amber-50/80 dark:bg-[#141008]/95 border-amber-300/90 dark:border-amber-500/35 shadow-xs">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
               No vinieron (últimos 30 días)
             </span>
-            <ShieldAlert className="w-4 h-4 text-amber-400" />
+            <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400" />
           </div>
           <div className="mt-1.5 flex items-baseline gap-2">
-            <span className="text-xl font-black text-white">{analytics.noShows.count30Days}</span>
-            <span className="text-xs font-mono font-bold text-amber-300">
+            <span className="text-xl font-black text-slate-900 dark:text-white tabular-nums">{analytics.noShows.count30Days}</span>
+            <span className="text-xs font-mono font-bold text-amber-800 dark:text-amber-300 tabular-nums">
               ({formatARS(analytics.noShows.retainedDepositsArs)} retenidos)
             </span>
           </div>
-          <p className="text-[11px] text-amber-200/75 mt-0.5">
+          <p className="text-[11px] text-amber-800/80 dark:text-amber-200/75 mt-0.5">
             En todos los ausentes, la seña quedó a favor del club sin reembolso automático.
           </p>
         </Card>
       </div>
 
       {/* Gráfico de Ingresos por Día (14 días) */}
-      <Card className="bg-slate-900/80 border-slate-800 rounded-2xl">
+      <Card className="bg-white dark:bg-[#0C1220] border-slate-200/90 dark:border-white/[0.08] rounded-2xl shadow-xs">
         <CardHeader className="pb-2">
-          <CardTitle className="text-xs sm:text-sm font-bold text-white flex items-center justify-between gap-2">
+          <CardTitle className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white flex items-center justify-between gap-2">
             <span className="flex items-center gap-2">
-              <TrendingUp className="w-4 h-4 text-emerald-400" />
+              <TrendingUp className="w-4 h-4 text-emerald-600 dark:text-lime-400" />
               Ingresos diarios (14 días)
             </span>
-            <span className="text-[10px] font-normal text-slate-400">
+            <span className="text-[10px] font-normal text-slate-500 dark:text-slate-400">
               Verde: L–V · Ámbar: Fin de semana · Celeste: Hoy
             </span>
           </CardTitle>
@@ -132,30 +132,30 @@ export function CajaBusinessAnalytics({ tenantId }: CajaBusinessAnalyticsProps) 
 
       {/* Desglose Por Cancha & Cómo Reservan */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <Card className="bg-slate-900/80 border-slate-800 rounded-2xl">
+        <Card className="bg-white dark:bg-[#0C1220] border-slate-200/90 dark:border-white/[0.08] rounded-2xl shadow-xs">
           <CardHeader className="pb-2">
-            <CardTitle className="text-xs sm:text-sm font-bold text-white flex items-center gap-2">
-              <Layers className="w-4 h-4 text-emerald-400" />
+            <CardTitle className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Layers className="w-4 h-4 text-emerald-600 dark:text-lime-400" />
               Rendimiento por Cancha (14 días)
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-2.5">
             {analytics.byCourt.length === 0 ? (
-              <p className="text-xs text-slate-400 py-3">Sin reservas registradas en los últimos 14 días.</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 py-3">Sin reservas registradas en los últimos 14 días.</p>
             ) : (
               analytics.byCourt.map((c) => (
                 <div key={c.courtId} className="space-y-1">
                   <div className="flex items-center justify-between text-xs">
-                    <span className="font-bold text-slate-200 truncate">
-                      {c.courtName} <span className="text-slate-400 font-normal">({c.bookingsCount} t.)</span>
+                    <span className="font-bold text-slate-800 dark:text-slate-200 truncate">
+                      {c.courtName} <span className="text-slate-500 dark:text-slate-400 font-normal">({c.bookingsCount} t.)</span>
                     </span>
-                    <span className="font-mono font-bold text-emerald-400 shrink-0">
+                    <span className="font-mono font-bold text-emerald-700 dark:text-lime-300 shrink-0 tabular-nums">
                       {formatARS(c.revenueArs)}
                     </span>
                   </div>
-                  <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                  <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-white/[0.08] overflow-hidden">
                     <div
-                      className="h-full rounded-full bg-emerald-500"
+                      className="h-full rounded-full bg-linear-to-r from-emerald-500 to-lime-400"
                       style={{ width: `${Math.max(4, c.sharePct)}%` }}
                     />
                   </div>
@@ -165,10 +165,10 @@ export function CajaBusinessAnalytics({ tenantId }: CajaBusinessAnalyticsProps) 
           </CardContent>
         </Card>
 
-        <Card className="bg-slate-900/80 border-slate-800 rounded-2xl">
+        <Card className="bg-white dark:bg-[#0C1220] border-slate-200/90 dark:border-white/[0.08] rounded-2xl shadow-xs">
           <CardHeader className="pb-2">
-            <CardTitle className="text-xs sm:text-sm font-bold text-white flex items-center gap-2">
-              <Globe className="w-4 h-4 text-sky-400" />
+            <CardTitle className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Globe className="w-4 h-4 text-sky-600 dark:text-sky-400" />
               Cómo Reservan (Canales 14 días)
             </CardTitle>
           </CardHeader>

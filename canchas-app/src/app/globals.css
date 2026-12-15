@@ -41,7 +41,7 @@
   --shadow-xl:  0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);
 }
 
-/* ─── Light Mode Theme (Default / html:not(.dark)) ─────────────────────────── */
+/* ─── Light Mode Theme (html:not(.dark)) ───────────────────────────────────── */
 html:not(.dark) {
   color-scheme: light;
   --surface-0: #ffffff;
@@ -51,18 +51,41 @@ html:not(.dark) {
   --text-primary: #0f172a;
   --text-secondary: #475569;
   --text-muted: #64748b;
+  --stadium-lime: #65a30d;
+  --stadium-emerald: #059669;
+  --stadium-amber: #d97706;
 }
 
-/* ─── Dark Mode Theme (html.dark) ────────────────────────────────────────── */
+/* ─── Dark Stadium Nocturno Theme (html.dark) ─────────────────────────────── */
 html.dark {
   color-scheme: dark;
-  --surface-0: #111827;
-  --surface-1: #0b0f19;
-  --surface-2: #161f30;
-  --surface-3: #222f46;
+  --surface-0: #0C1220;
+  --surface-1: #060911;
+  --surface-2: #121B2E;
+  --surface-3: #1E2B45;
   --text-primary: #f8fafc;
   --text-secondary: #94a3b8;
   --text-muted: #64748b;
+  --stadium-lime: #D4FF00;
+  --stadium-emerald: #10B981;
+  --stadium-amber: #F59E0B;
+}
+
+.font-display {
+  font-family: var(--font-outfit), 'Outfit', 'Inter', system-ui, sans-serif;
+}
+
+.stadium-spotlight {
+  background: transparent;
+}
+
+html.dark .stadium-spotlight {
+  background: radial-gradient(
+    ellipse 80% 50% at 50% -15%,
+    rgba(16, 185, 129, 0.12),
+    rgba(212, 255, 0, 0.03) 45%,
+    transparent 75%
+  );
 }
 
 /* ─── Base ──────────────────────────────────────────────────────────────────── */

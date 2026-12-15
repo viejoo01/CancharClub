@@ -27,6 +27,7 @@ import { getVenueBookings } from '@/config/venues-data'
 import { getMaxCourtsAllowedForPlan, COURT_LIMIT_EXCEEDED_MESSAGE, type SaaSPlanId } from '@/config/saas-plans'
 import { syncPreapprovalAmountIfNeeded } from '@/lib/billing/saas-billing-internal.server'
 import { advanceWaitlistCascade } from '@/actions/waitlist.actions'
+import type { ClubExtraItem } from '@/lib/aerial-map-utils'
 
 // ─── NORMALIZADORES DE ENUMS POSTGRESQL ───────────────────────────────────────
 
@@ -2379,10 +2380,14 @@ export async function getClubPublicData(slug: string): Promise<ClubData> {
     }
     let locationReference = ''
     let dynamicPricing: import('@/config/clubs-catalog').ClubData['dynamicPricing'] = undefined
+    let clubExtras: ClubExtraItem[] = []
 
     if (tenant.description) {
       try {
         const parsed = JSON.parse(tenant.description)
+        if (Array.isArray(parsed.club_extras)) {
+          clubExtras = (parsed.club_extras as ClubExtraItem[]).filter((e) => e && e.isActive !== false && Number(e.priceArs) > 0)
+        }
         if (parsed.dynamic_pricing) {
           dynamicPricing = parsed.dynamic_pricing
         }
@@ -2477,6 +2482,7 @@ export async function getClubPublicData(slug: string): Promise<ClubData> {
       highlightBadge,
       isHighlightActive,
       socialLinks,
+      extras: clubExtras,
       dynamicPricing,
     }
   } catch (err) {

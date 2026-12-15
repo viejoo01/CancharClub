@@ -41,6 +41,7 @@ import {
 } from '@/components/ui/dialog'
 import { formatARS, cleanNoteForDisplay, paymentMethodLabel, getArgentinaTodayIso } from '@/lib/utils'
 import { getDailyCashReport, saveBlindAuditAction, type DailyCashReport, type DailyCashEntry } from '@/actions/analytics.actions'
+import { CajaBusinessAnalytics } from '@/components/dashboard/caja-business-analytics'
 import { toast } from 'sonner'
 import { useTenantId, useUserRole } from '@/hooks/use-tenant-id'
 
@@ -884,6 +885,9 @@ export default function CajaPage() {
           )}
         </DialogContent>
       </Dialog>
+
+      {/* Analítica de 14 días, canales, canchas, extras y señas retenidas */}
+      <CajaBusinessAnalytics tenantId={tenantId} />
     </div>
   )
 }

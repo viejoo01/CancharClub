@@ -11,7 +11,10 @@ import {
   Sparkles,
   Layers,
   Zap,
-  ShieldCheck
+  ShieldCheck,
+  LayoutGrid,
+  Map as MapIcon,
+  GraduationCap,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { QuickBookingModal, computeSlotPrice, type QuickBookingPriceRule } from './quick-booking-modal'
@@ -19,6 +22,8 @@ import { BookingDetailsModal } from './booking-details-modal'
 import { RainProtocolModal } from './rain-protocol-modal'
 import { ClubScheduleModal } from './club-schedule-modal'
 import { EmptyCourtsState } from './empty-courts-state'
+import { LiveComplexPanel } from './live-complex-panel'
+import { MobileHorizontalGrid } from './mobile-horizontal-grid'
 import { useCalendarShortcuts } from './use-calendar-shortcuts'
 import { CalendarHeaderToolbar } from './calendar-header-toolbar'
 import { formatARS, formatTime, getArgentinaTodayIso, getArgentinaTimeStr, isAbonoBooking } from '@/lib/utils'
@@ -702,6 +707,9 @@ export function CalendarGrid({
 
   const [loadedBookings, setLoadedBookings] = useState<CalendarBooking[]>(initialBookings || [])
   const [syncError, setSyncError] = useState(false)
+  const [dashboardViewMode, setDashboardViewMode] = useState<'GRID' | 'LIVE_MAP'>('GRID')
+  const [mobileGridStyle, setMobileGridStyle] = useState<'HORIZONTAL' | 'CLASSIC'>('CLASSIC')
+  const [newlyArrivedIds, setNewlyArrivedIds] = useState<Set<string>>(() => new Set())
   const isInitialMount = useRef(true)
   const prevDateRef = useRef<string>(initialDate)
   const selectedDateRef = useRef<string>(selectedDate)
@@ -863,8 +871,14 @@ export function CalendarGrid({
           if (prevSig !== freshSig) {
             // Notificaciones en vivo de altas y bajas de turnos
             if (freshList.length > prev.length) {
-              const newB = freshList.find(f => !prev.some(p => p.id === f.id))
-              if (newB) {
+              const newItems = freshList.filter(f => !prev.some(p => p.id === f.id))
+              if (newItems.length > 0) {
+                setNewlyArrivedIds((ids) => {
+                  const next = new Set(ids)
+                  for (const item of newItems) next.add(item.id)
+                  return next
+                })
+                const newB = newItems[0]
                 toast.success('¡Nueva reserva registrada en el sistema!', {
                   description: `${newB.customer_name} en ${newB.courts && !Array.isArray(newB.courts) ? newB.courts.name : 'Cancha'}`
                 })
@@ -1342,7 +1356,66 @@ export function CalendarGrid({
         </div>
       )}
 
-      {/* Matriz de Calendario o Estado Vacío */}
+      {/* Selector de Vista Operativa: Grilla Horaria vs En Vivo (Plano Cenital) + Mobile Horizontal */}
+      {filteredCourts.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex items-center rounded-xl bg-slate-100 dark:bg-slate-900/90 p-1 border border-slate-200 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => setDashboardViewMode('GRID')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                dashboardViewMode === 'GRID'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+              <span>Grilla</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDashboardViewMode('LIVE_MAP')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                dashboardViewMode === 'LIVE_MAP'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <MapIcon className="w-3.5 h-3.5" />
+              <span>En Vivo (Plano)</span>
+            </button>
+          </div>
+
+          {dashboardViewMode === 'GRID' && (
+            <div className="flex md:hidden items-center rounded-xl bg-slate-100 dark:bg-slate-900/90 p-1 border border-slate-200 dark:border-slate-800 text-[11px] font-bold">
+              <button
+                type="button"
+                onClick={() => setMobileGridStyle('CLASSIC')}
+                className={`px-2.5 py-1 rounded-lg cursor-pointer ${
+                  mobileGridStyle === 'CLASSIC'
+                    ? 'bg-slate-800 text-white'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                Clásica
+              </button>
+              <button
+                type="button"
+                onClick={() => setMobileGridStyle('HORIZONTAL')}
+                className={`px-2.5 py-1 rounded-lg cursor-pointer ${
+                  mobileGridStyle === 'HORIZONTAL'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                Compacta (Horizontal)
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Matriz de Calendario, Torre en Vivo o Estado Vacío */}
       {courts.length === 0 ? (
         <EmptyCourtsState onAddCourt={() => router.push('/dashboard/canchas')} />
       ) : filteredCourts.length === 0 ? (
@@ -1367,12 +1440,48 @@ export function CalendarGrid({
             Restablecer Filtros
           </Button>
         </div>
+      ) : dashboardViewMode === 'LIVE_MAP' ? (
+        <LiveComplexPanel
+          tenantId={tenantId}
+          courts={filteredCourts}
+          bookings={activeBookings}
+          selectedDate={selectedDate}
+          currentTimeStr={currentTimeStr}
+          priceRules={priceRules}
+          schedule={schedule}
+          formatTimeArg={formatTimeArgentina}
+          onRefreshBookings={() => {
+            fetchBookingsForDate(selectedDate, true)
+            onRefresh?.()
+          }}
+          onSelectBookingDetails={(b) => setSelectedBooking(b)}
+          onOpenQuickBook={(courtId, time) => {
+            setQuickBookSlot({ courtId, time })
+            setIsQuickBookOpen(true)
+          }}
+        />
       ) : (
         <>
+        {mobileGridStyle === 'HORIZONTAL' && (
+          <div className="md:hidden">
+            <MobileHorizontalGrid
+              courts={filteredCourts}
+              bookings={activeBookings}
+              timeSlots={timeSlots}
+              selectedDate={selectedDate}
+              formatTimeArg={formatTimeArgentina}
+              onSelectBooking={(b) => setSelectedBooking(b)}
+              onSelectEmptySlot={(courtId, time) => {
+                setQuickBookSlot({ courtId, time })
+                setIsQuickBookOpen(true)
+              }}
+            />
+          </div>
+        )}
         <div 
           ref={gridContainerRef}
           onWheel={handleGridWheel}
-          className="flex-1 overflow-x-auto overflow-y-auto h-[calc(100vh-130px)] min-h-145 rounded-2xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#0B0F19] shadow-sm dark:shadow-2xl custom-scrollbar overscroll-y-auto relative select-none sm:select-auto w-full"
+          className={`${mobileGridStyle === 'HORIZONTAL' ? 'hidden md:block ' : ''}flex-1 overflow-x-auto overflow-y-auto h-[calc(100vh-130px)] min-h-145 rounded-2xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#0B0F19] shadow-sm dark:shadow-2xl custom-scrollbar overscroll-y-auto relative select-none sm:select-auto w-full`}
           style={{ scrollBehavior: 'smooth' }}
         >
         <div 
@@ -1481,9 +1590,19 @@ export function CalendarGrid({
                       recurring_slot_id: booking.recurring_slot_id,
                       internal_notes: booking.internal_notes,
                     })
+                    const isClassBooking = /\b(clase|profe|profesor|entrenamiento)\b/i.test(booking.internal_notes || '')
+                    const isNewLive = newlyArrivedIds.has(booking.id)
+                    const bookingEndMins = timeStringToMinutes(endTime)
+                    const currentNowMins = timeStringToMinutes(currentTimeStr)
+                    const isPastBooking = isToday && bookingEndMins > 0 && bookingEndMins <= currentNowMins
+                    const pastDimClass = isPastBooking ? 'opacity-60 hover:opacity-100' : ''
 
                     // Estilo de tarjeta de evento de alta gama con banda de estado vertical izquierda
-                    const colorClasses = isAbono
+                    const colorClasses = isNewLive
+                      ? 'bg-lime-500/[0.12] dark:bg-lime-500/[0.18] border-lime-400/70 dark:border-lime-400/50 border-l-4 border-l-lime-400 text-slate-900 dark:text-lime-100 shadow-2xs'
+                      : isClassBooking
+                      ? 'bg-orange-500/[0.09] dark:bg-orange-500/[0.15] border-orange-200/90 dark:border-orange-500/25 border-l-4 border-l-orange-400 text-orange-950 dark:text-orange-100 shadow-2xs'
+                      : isAbono
                       ? 'bg-purple-500/[0.08] dark:bg-purple-500/[0.14] border-purple-200/90 dark:border-white/[0.08] border-l-4 border-l-purple-500 text-purple-950 dark:text-purple-100 shadow-2xs'
                       : isPendingValidation
                       ? 'bg-amber-500/[0.08] dark:bg-amber-500/[0.14] border-amber-200/90 dark:border-white/[0.08] border-l-4 border-l-amber-500 text-amber-950 dark:text-amber-100 shadow-2xs'
@@ -1516,14 +1635,23 @@ export function CalendarGrid({
                           className={`${isCompact ? 'p-1' : 'p-1.5'} border-r border-slate-100 dark:border-white/[0.04] last:border-r-0 cursor-pointer group min-w-0`}
                         >
                           <div
-                            className={`h-full w-full rounded-2xl ${isCompact ? 'p-1.5' : 'p-2.5'} flex flex-col justify-between transition-all duration-150 border ${colorClasses} ${searchHighlightClasses} ${isHovered ? 'scale-[1.01] shadow-md z-20 brightness-105' : 'shadow-2xs'}`}
+                            className={`h-full w-full rounded-2xl ${isCompact ? 'p-1.5' : 'p-2.5'} flex flex-col justify-between transition-all duration-150 border ${colorClasses} ${pastDimClass} ${searchHighlightClasses} ${isHovered ? 'scale-[1.01] shadow-md z-20 brightness-105' : 'shadow-2xs'}`}
                           >
                             <div className="flex items-start justify-between gap-1">
                               <div className="min-w-0 flex-1">
                                 <span className={`font-bold truncate block text-slate-900 dark:text-white ${isCompact ? 'text-[11px] leading-tight' : 'text-xs'}`}>
                                   {booking.customer_name}
                                 </span>
-                                {isPendingValidation ? (
+                                {isNewLive ? (
+                                  <span className="inline-block mt-0.5 text-[8px] font-black uppercase px-1.5 py-0.2 rounded-md bg-lime-400 text-slate-950 tracking-wider">
+                                    NUEVA
+                                  </span>
+                                ) : isClassBooking ? (
+                                  <span className="inline-flex items-center gap-0.5 mt-0.5 text-[8px] font-bold uppercase px-1.5 py-0.2 rounded-md bg-orange-500/20 text-orange-800 dark:text-orange-200 border border-orange-500/30 tracking-wider">
+                                    <GraduationCap className="w-2.5 h-2.5" />
+                                    Clase
+                                  </span>
+                                ) : isPendingValidation ? (
                                   <span className="inline-block mt-0.5 text-[8px] font-bold uppercase px-1.5 py-0.2 rounded-md bg-amber-500/20 text-amber-900 dark:text-amber-200 border border-amber-500/30 tracking-wider">
                                     VALIDAR
                                   </span>
@@ -1581,14 +1709,23 @@ export function CalendarGrid({
                           className={`${isCompact ? 'px-1 pt-1' : 'px-1.5 pt-1.5'} pb-0 border-r border-slate-100 dark:border-white/[0.04] last:border-r-0 cursor-pointer relative z-10 flex flex-col min-w-0`}
                         >
                           <div
-                            className={`h-full ${isCompact ? 'min-h-10.5 px-2 py-1' : 'min-h-15 p-2.5'} w-full rounded-t-2xl rounded-b-none flex flex-col justify-between transition-all duration-150 border-t border-x border-b-0 -mb-px relative z-10 ${colorClasses} ${searchHighlightClasses} ${isHovered ? 'brightness-105' : ''}`}
+                            className={`h-full ${isCompact ? 'min-h-10.5 px-2 py-1' : 'min-h-15 p-2.5'} w-full rounded-t-2xl rounded-b-none flex flex-col justify-between transition-all duration-150 border-t border-x border-b-0 -mb-px relative z-10 ${colorClasses} ${pastDimClass} ${searchHighlightClasses} ${isHovered ? 'brightness-105' : ''}`}
                           >
                             <div className="flex items-start justify-between gap-1">
                               <div className="min-w-0 flex-1">
                                 <span className={`font-bold truncate block text-slate-900 dark:text-white ${isCompact ? 'text-[11px] leading-tight' : 'text-xs'}`}>
                                   {booking.customer_name}
                                 </span>
-                                {isPendingValidation ? (
+                                {isNewLive ? (
+                                  <span className="inline-block mt-0.5 text-[8px] font-black uppercase px-1.5 py-0.2 rounded-md bg-lime-400 text-slate-950 tracking-wider">
+                                    NUEVA
+                                  </span>
+                                ) : isClassBooking ? (
+                                  <span className="inline-flex items-center gap-0.5 mt-0.5 text-[8px] font-bold uppercase px-1.5 py-0.2 rounded-md bg-orange-500/20 text-orange-800 dark:text-orange-200 border border-orange-500/30 tracking-wider">
+                                    <GraduationCap className="w-2.5 h-2.5" />
+                                    Clase
+                                  </span>
+                                ) : isPendingValidation ? (
                                   <span className="inline-block mt-0.5 text-[8px] font-bold uppercase px-1.5 py-0.2 rounded-md bg-amber-500/20 text-amber-900 dark:text-amber-200 border border-amber-500/30 tracking-wider">
                                     VALIDAR
                                   </span>
@@ -1646,7 +1783,7 @@ export function CalendarGrid({
                           className={`${isCompact ? 'px-1' : 'px-1.5'} py-0 border-r border-slate-100 dark:border-white/[0.04] last:border-r-0 cursor-pointer relative z-10 flex flex-col min-w-0`}
                         >
                           <div
-                            className={`h-full ${isCompact ? 'min-h-11 px-2 py-0.5' : 'min-h-16 px-2.5 py-1.5'} w-full rounded-none flex items-center justify-between transition-all duration-150 border-x border-y-0 -my-px relative z-10 ${colorClasses} ${searchHighlightClasses} ${isHovered ? 'brightness-105' : ''}`}
+                            className={`h-full ${isCompact ? 'min-h-11 px-2 py-0.5' : 'min-h-16 px-2.5 py-1.5'} w-full rounded-none flex items-center justify-between transition-all duration-150 border-x border-y-0 -my-px relative z-10 ${colorClasses} ${pastDimClass} ${searchHighlightClasses} ${isHovered ? 'brightness-105' : ''}`}
                           >
                             <span className="text-[10px] font-medium opacity-80 italic truncate text-slate-700 dark:text-slate-300">
                               {isCompact ? 'En curso' : 'Turno en curso...'}
@@ -1669,7 +1806,7 @@ export function CalendarGrid({
                         className={`${isCompact ? 'px-1 pb-1' : 'px-1.5 pb-1.5'} pt-0 border-r border-slate-100 dark:border-white/[0.04] last:border-r-0 cursor-pointer relative z-10 flex flex-col min-w-0`}
                       >
                         <div
-                          className={`h-full ${isCompact ? 'min-h-10.5 px-2 py-1' : 'min-h-15 px-2.5 py-2'} w-full rounded-b-2xl rounded-t-none flex flex-col justify-between transition-all duration-150 border-b border-x border-t-0 -mt-px relative z-10 ${colorClasses} ${searchHighlightClasses} ${isHovered ? 'brightness-105' : ''}`}
+                          className={`h-full ${isCompact ? 'min-h-10.5 px-2 py-1' : 'min-h-15 px-2.5 py-2'} w-full rounded-b-2xl rounded-t-none flex flex-col justify-between transition-all duration-150 border-b border-x border-t-0 -mt-px relative z-10 ${colorClasses} ${pastDimClass} ${searchHighlightClasses} ${isHovered ? 'brightness-105' : ''}`}
                         >
                           <div className={`flex items-center justify-between w-full h-full ${isCompact ? 'text-[10px]' : 'text-[11px]'} mt-auto gap-1`}>
                             <div className="flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-300 truncate">

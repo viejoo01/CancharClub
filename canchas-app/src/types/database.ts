@@ -521,6 +521,9 @@ export interface CreateBookingPayload {
   claim_id?: string
   wallet_applied_ars?: number
   coupon_code?: string
+  selected_extras?: Array<{ id: string; qty: number }>
+  players_count?: number
+  missing_players?: number
 }
 
 /** Respuesta del Server Action de checkout */

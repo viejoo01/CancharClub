@@ -974,3 +974,231 @@ export async function getOccupancyReport(tenantId: string): Promise<OccupancyRep
     return emptyReport
   }
 }
+
+export interface ClubBusinessAnalytics {
+  daysWindow: number
+  total14DaysArs: number
+  totalBookings14Days: number
+  extrasRevenueArs: number
+  dailyRevenue: Array<{
+    date: string
+    shortLabel: string
+    isWeekend: boolean
+    isToday: boolean
+    revenueArs: number
+    bookingsCount: number
+  }>
+  byCourt: Array<{
+    courtId: string
+    courtName: string
+    bookingsCount: number
+    revenueArs: number
+    sharePct: number
+  }>
+  byChannel: {
+    web: { count: number; revenueArs: number; pct: number }
+    desk: { count: number; revenueArs: number; pct: number }
+    recurring: { count: number; revenueArs: number; pct: number }
+  }
+  noShows: {
+    count30Days: number
+    retainedDepositsArs: number
+  }
+}
+
+export async function getClubBusinessAnalytics(
+  tenantId: string,
+  days = 14
+): Promise<ClubBusinessAnalytics> {
+  const safeDays = Math.max(7, Math.min(30, Math.round(days)))
+  const todayIso = getArgentinaTodayIso()
+
+  const empty: ClubBusinessAnalytics = {
+    daysWindow: safeDays,
+    total14DaysArs: 0,
+    totalBookings14Days: 0,
+    extrasRevenueArs: 0,
+    dailyRevenue: [],
+    byCourt: [],
+    byChannel: {
+      web: { count: 0, revenueArs: 0, pct: 0 },
+      desk: { count: 0, revenueArs: 0, pct: 0 },
+      recurring: { count: 0, revenueArs: 0, pct: 0 },
+    },
+    noShows: { count30Days: 0, retainedDepositsArs: 0 },
+  }
+
+  const effectiveTenantId = await resolveEffectiveTenantId(tenantId)
+  if (!effectiveTenantId) return empty
+
+  const authCheck = await assertTenantMember(effectiveTenantId)
+  if (!authCheck.authorized) return empty
+
+  try {
+    const supabase = await createServiceClient()
+    const start14Iso = getArgentinaTodayIso(new Date(Date.now() - (safeDays - 1) * 86_400_000))
+    const start30Iso = getArgentinaTodayIso(new Date(Date.now() - 29 * 86_400_000))
+    const window14Start = new Date(`${start14Iso}T00:00:00-03:00`).toISOString()
+    const window30Start = new Date(`${start30Iso}T00:00:00-03:00`).toISOString()
+    const windowEnd = new Date(`${todayIso}T23:59:59.999-03:00`).toISOString()
+
+    const [courtsRes, bookings14Res, noShow30Res] = await Promise.all([
+      supabase
+        .from('courts')
+        .select('id, name')
+        .eq('tenant_id', effectiveTenantId),
+      supabase
+        .from('bookings')
+        .select('id, court_id, booked_at, status, price_total_cents, deposit_cents, payment_method, recurring_slot_id, staff_notes')
+        .eq('tenant_id', effectiveTenantId)
+        .filter('booked_at', 'ov', `[${window14Start},${windowEnd}]`)
+        .neq('status', 'cancelled'),
+      supabase
+        .from('bookings')
+        .select('id, deposit_cents, status')
+        .eq('tenant_id', effectiveTenantId)
+        .eq('status', 'no_show')
+        .gte('created_at', window30Start),
+    ])
+
+    const courtNameMap = new Map<string, string>()
+    for (const c of courtsRes.data || []) {
+      courtNameMap.set(c.id, c.name || 'Cancha')
+    }
+
+    // Construir mapa diario de los últimos N días
+    const dayMap = new Map<string, { revenueArs: number; bookingsCount: number; isWeekend: boolean; shortLabel: string }>()
+    const dayNames = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb']
+    for (let i = safeDays - 1; i >= 0; i--) {
+      const d = new Date(Date.now() - i * 86_400_000)
+      const iso = getArgentinaTodayIso(d)
+      const [y, m, dd] = iso.split('-').map(Number)
+      const argMid = new Date(y, m - 1, dd, 12, 0, 0)
+      const dow = argMid.getDay()
+      dayMap.set(iso, {
+        revenueArs: 0,
+        bookingsCount: 0,
+        isWeekend: dow === 0 || dow === 6,
+        shortLabel: `${dayNames[dow]} ${dd}`,
+      })
+    }
+
+    const courtAgg = new Map<string, { bookingsCount: number; revenueArs: number }>()
+    let total14DaysArs = 0
+    let totalBookings14Days = 0
+    let extrasRevenueArs = 0
+    const ch = {
+      web: { count: 0, revenueArs: 0 },
+      desk: { count: 0, revenueArs: 0 },
+      recurring: { count: 0, revenueArs: 0 },
+    }
+
+    for (const b of bookings14Res.data || []) {
+      const rawStatus = String(b.status || '').toLowerCase()
+      if (rawStatus === 'cancelled') continue
+
+      const priceArs = Math.round(Number(b.price_total_cents || 0) / 100)
+      const depositArs = Math.round(Number(b.deposit_cents || 0) / 100)
+      const effectiveRevenue = rawStatus === 'pending_deposit' ? 0 : (rawStatus === 'no_show' ? depositArs : priceArs)
+
+      let dateIso = todayIso
+      if (b.booked_at) {
+        const m = String(b.booked_at).match(/\["?([^,"]+)/)
+        if (m && m[1]) {
+          let s = m[1].replace(' ', 'T')
+          if (s.endsWith('+00')) s = s.replace('+00', 'Z')
+          const parsed = new Date(s)
+          if (!isNaN(parsed.getTime())) {
+            dateIso = getArgentinaTodayIso(parsed)
+          }
+        }
+      }
+
+      const dayBucket = dayMap.get(dateIso)
+      if (dayBucket) {
+        dayBucket.revenueArs += effectiveRevenue
+        dayBucket.bookingsCount += 1
+      }
+
+      total14DaysArs += effectiveRevenue
+      totalBookings14Days += 1
+
+      // Sumar extras validados en staff_notes: [Extras: ... (+$3500)]
+      const extrasMatch = String(b.staff_notes || '').match(/\[Extras:[^\]]*\(\+\$?([\d.,]+)\)\]/i)
+      if (extrasMatch && extrasMatch[1] && rawStatus !== 'pending_deposit') {
+        const cleanNum = Number(extrasMatch[1].replace(/[^\d]/g, '')) || 0
+        extrasRevenueArs += cleanNum
+      }
+
+      const cAgg = courtAgg.get(b.court_id) || { bookingsCount: 0, revenueArs: 0 }
+      cAgg.bookingsCount += 1
+      cAgg.revenueArs += effectiveRevenue
+      courtAgg.set(b.court_id, cAgg)
+
+      const isAbono = isAbonoBooking({
+        recurring_slot_id: b.recurring_slot_id,
+        payment_method: b.payment_method,
+        staff_notes: b.staff_notes,
+      })
+      const isWeb = String(b.staff_notes || '').includes('Reserva Online')
+      if (isAbono) {
+        ch.recurring.count += 1
+        ch.recurring.revenueArs += effectiveRevenue
+      } else if (isWeb) {
+        ch.web.count += 1
+        ch.web.revenueArs += effectiveRevenue
+      } else {
+        ch.desk.count += 1
+        ch.desk.revenueArs += effectiveRevenue
+      }
+    }
+
+    const dailyRevenue = Array.from(dayMap.entries()).map(([date, info]) => ({
+      date,
+      shortLabel: info.shortLabel,
+      isWeekend: info.isWeekend,
+      isToday: date === todayIso,
+      revenueArs: info.revenueArs,
+      bookingsCount: info.bookingsCount,
+    }))
+
+    const byCourt = Array.from(courtAgg.entries())
+      .map(([courtId, stats]) => ({
+        courtId,
+        courtName: courtNameMap.get(courtId) || 'Cancha',
+        bookingsCount: stats.bookingsCount,
+        revenueArs: stats.revenueArs,
+        sharePct: total14DaysArs > 0 ? Math.round((stats.revenueArs / total14DaysArs) * 100) : 0,
+      }))
+      .sort((a, b) => b.revenueArs - a.revenueArs)
+
+    const pctOf = (c: number) => (totalBookings14Days > 0 ? Math.round((c / totalBookings14Days) * 100) : 0)
+
+    const noShowRows = noShow30Res.data || []
+    const retainedDepositsArs = noShowRows.reduce(
+      (sum, row) => sum + Math.round(Number(row.deposit_cents || 0) / 100),
+      0
+    )
+
+    return {
+      daysWindow: safeDays,
+      total14DaysArs,
+      totalBookings14Days,
+      extrasRevenueArs,
+      dailyRevenue,
+      byCourt,
+      byChannel: {
+        web: { ...ch.web, pct: pctOf(ch.web.count) },
+        desk: { ...ch.desk, pct: pctOf(ch.desk.count) },
+        recurring: { ...ch.recurring, pct: pctOf(ch.recurring.count) },
+      },
+      noShows: {
+        count30Days: noShowRows.length,
+        retainedDepositsArs,
+      },
+    }
+  } catch (err) {
+    console.error('[getClubBusinessAnalytics] Error:', err)
+    return empty
+  }
+}

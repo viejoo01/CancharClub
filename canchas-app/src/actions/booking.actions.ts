@@ -49,6 +49,10 @@ import {
   evaluatePromoCouponInternal,
   consumePromoCouponUsageInternal,
 } from '@/lib/coupons.server'
+import {
+  readTenantClubExtrasInternal,
+  validateSelectedExtras,
+} from '@/lib/club-extras.server'
 
 function isValidUuid(id?: string | null): boolean {
   return Boolean(id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))
@@ -368,6 +372,22 @@ export async function initiateOnlineCheckout(
       }
     }
 
+    // 2.2.06 Validación autoritativa de extras de equipamiento en servidor
+    let extrasNote = ''
+    if (Array.isArray(payload.selected_extras) && payload.selected_extras.length > 0) {
+      const { extras: catalogExtras } = await readTenantClubExtrasInternal(effectiveTenantId)
+      const extrasRes = validateSelectedExtras(catalogExtras, payload.selected_extras)
+      if (extrasRes.totalExtrasArs > 0) {
+        finalTotalArs += extrasRes.totalExtrasArs
+        extrasNote = extrasRes.noteSummary
+      }
+    }
+
+    const missingPlayersNum = Math.max(0, Math.min(6, Math.round(Number(payload.missing_players) || 0)))
+    const missingPlayersNote = missingPlayersNum > 0 ? ` [Faltan ${missingPlayersNum} jugadores]` : ''
+    const playersCountNum = Math.max(0, Math.min(24, Math.round(Number(payload.players_count) || 0)))
+    const splitNote = playersCountNum > 1 ? ` [Jugadores: ${playersCountNum}]` : ''
+
     // 2.2.1 Validación y débito atómico previo de saldo de billetera virtual (customer_credits)
     // Blindaje contra free-booking bypass: el saldo DEBE debitarse exitosamente ANTES de insertar la reserva.
     const walletRequestedArs = Math.max(0, Number(payload.wallet_applied_ars) || 0)
@@ -456,7 +476,7 @@ export async function initiateOnlineCheckout(
     const paymentLabel = payload.payment_method === 'MERCADOPAGO' ? 'Mercado Pago' : 'Transferencia'
     const customerNotesPart = payload.customer_notes?.trim() ? ` - ${payload.customer_notes.trim()}` : ''
     const walletNotePart = walletActuallyAppliedArs > 0 ? ` [Billetera: -$${walletActuallyAppliedArs}]` : ''
-    const noteText = `Reserva Online 24hs - Seña: $${finalDepositArs} (${paymentLabel})${appliedCouponNote}${walletNotePart}${customerNotesPart}`
+    const noteText = `Reserva Online 24hs - Seña: $${finalDepositArs} (${paymentLabel})${appliedCouponNote}${extrasNote}${missingPlayersNote}${splitNote}${walletNotePart}${customerNotesPart}`
 
     let dbInsertSuccess = false
     let hasRolledBack = false

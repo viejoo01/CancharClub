@@ -45,18 +45,9 @@ interface DbTenantSelectRow {
   mp_access_token: string | null
 }
 
-const dashboardPageCache = new Map<string, { data: DashboardPageData; expiresAt: number }>()
-
 export async function invalidateDashboardPageCache(tenantId?: string) {
-  if (tenantId) {
-    for (const key of dashboardPageCache.keys()) {
-      if (key.startsWith(tenantId)) {
-        dashboardPageCache.delete(key)
-      }
-    }
-  } else {
-    dashboardPageCache.clear()
-  }
+  // No-op: el servidor consulta PostgreSQL directo para evitar desfases entre isolates Edge.
+  void tenantId
 }
 
 /**
@@ -105,14 +96,7 @@ async function loadDashboardInitialData(requestedDate?: string): Promise<Dashboa
     }
   }
 
-  // Si existe en caché reciente de servidor (25s), retornar de inmediato (0ms de latencia)
-  const cacheKey = `${effectiveTenantId}_${initialDate}_${activeVenueId}`
-  const cached = dashboardPageCache.get(cacheKey)
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.data
-  }
-
-  // Carga paralela de alto rendimiento en el servidor
+  // Carga paralela directa desde PostgreSQL (sin caché local por isolate)
   const [courtsRes, bookingsData, scheduleData, priceRulesData, tenantRes] = await Promise.all([
     supabase
       .from('courts')
@@ -160,7 +144,6 @@ async function loadDashboardInitialData(requestedDate?: string): Promise<Dashboa
     priceRules: (priceRulesData || []) as unknown as QuickBookingPriceRule[],
   }
 
-  dashboardPageCache.set(cacheKey, { data: pageData, expiresAt: Date.now() + 25000 })
   return pageData
 }
 

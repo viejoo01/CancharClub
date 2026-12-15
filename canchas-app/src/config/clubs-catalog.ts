@@ -5,6 +5,7 @@
 
 import { DEFAULT_CLUB_SCHEDULE, type ClubScheduleConfig } from '@/lib/time-slots'
 import { getArgentinaTodayIso, parseArgentinaDate } from '@/lib/utils'
+import type { ClubExtraItem } from '@/lib/aerial-map-utils'
 
 export type SportCategory = 'PADEL' | 'FUTBOL' | 'TENIS' | 'BASQUET'
 
@@ -368,6 +369,7 @@ export interface ClubData {
   highlightBadge?: string
   isHighlightActive?: boolean
   socialLinks?: ClubSocialLinks
+  extras?: ClubExtraItem[]
   dynamicPricing?: {
     enable_last_minute?: boolean
     last_minute_discount_pct?: number

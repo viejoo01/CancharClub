@@ -114,6 +114,10 @@ function ConfirmationContent({ bookingId }: { bookingId: string }) {
   const phoneClub = receipt?.clubPhone || searchParams.get('phoneClub') || ''
   const method = receipt?.paymentMethod || searchParams.get('method') || 'TRANSFER'
   const alias = receipt?.bankAlias || searchParams.get('alias') || ''
+  const playersCount = Math.max(2, Math.min(24, Number(searchParams.get('players')) || 4))
+  const missingPlayersCount = Math.max(0, Math.min(6, Number(searchParams.get('missingPlayers')) || 0))
+  const extrasLabel = searchParams.get('extras') || ''
+  const perPlayerAmount = Math.round(total / playersCount)
 
   const rawAddressParam = searchParams.get('address')
   const rawMapsParam = searchParams.get('maps') || searchParams.get('mapsUrl')
@@ -149,6 +153,19 @@ function ConfirmationContent({ bookingId }: { bookingId: string }) {
 
   const waUrl = buildWhatsAppLink(phoneClub, message)
   const shareText = `Tengo reserva en ${courtName} para el ${date} a las ${displayTime} hs en ${clubName}`
+  const groupShareLines = [
+    `Muchachos, ya está reservada la cancha en *${clubName}*`,
+    `Cancha: *${courtName}*`,
+    `Cuándo: *${displayDate} · ${displayTime} hs*`,
+    `Dirección: ${clubAddress}`,
+    `Mapa: ${googleMapsUrl}`,
+    `Total: *${formatARS(total)}* · Cada uno pone: *${formatARS(perPlayerAmount)}* (${playersCount} jugadores)`,
+    deposit > 0 ? `Seña: ${formatARS(deposit)} · Resta en cancha: ${formatARS(Math.max(0, total - deposit))}` : '',
+    extrasLabel ? `Extras sumados: ${extrasLabel}` : '',
+    missingPlayersCount > 0 ? `Nos faltan ${missingPlayersCount} jugadores — el que se sume que avise!` : '',
+    typeof window !== 'undefined' ? `Pagá tu parte acá: ${window.location.origin}/partido/${bookingId}` : '',
+  ].filter(Boolean).join('\n')
+  const waGroupUrl = `https://wa.me/?text=${encodeURIComponent(groupShareLines)}`
 
   const handleShare = () => {
     if (navigator.share) {
@@ -239,9 +256,28 @@ function ConfirmationContent({ bookingId }: { bookingId: string }) {
             </div>
             <div className="flex justify-between text-slate-400">
               <span>Resta pagar en mostrador:</span>
-              <span className="text-amber-400 font-bold">{formatARS(total - deposit)}</span>
+              <span className="text-amber-400 font-bold">{formatARS(Math.max(0, total - deposit))}</span>
             </div>
+            <div className="flex justify-between text-slate-400">
+              <span>Cada uno pone ({playersCount} jug.):</span>
+              <span className="text-emerald-300 font-extrabold font-mono">{formatARS(perPlayerAmount)}</span>
+            </div>
+            {extrasLabel && (
+              <div className="flex justify-between text-slate-400">
+                <span>Extras:</span>
+                <span className="text-sky-300 font-semibold text-right">{extrasLabel}</span>
+              </div>
+            )}
           </div>
+
+          {missingPlayersCount > 0 && (
+            <div className="p-2.5 rounded-xl bg-sky-950/40 border border-sky-500/30 text-[11px] text-sky-200 flex items-center gap-2">
+              <Users className="w-4 h-4 text-sky-400 shrink-0" />
+              <span>
+                Informamos al club que les faltan <strong>{missingPlayersCount}</strong> jugadores para completar el partido.
+              </span>
+            </div>
+          )}
 
           {/* Recordatorio de Alias para Transferencia */}
           {isTransfer && alias && (
@@ -363,13 +399,23 @@ function ConfirmationContent({ bookingId }: { bookingId: string }) {
       {/* Botones de Acción */}
       <div className="w-full space-y-2.5 mt-4">
         <a
+          href={waGroupUrl}
+          target="_blank"
+          rel="noreferrer"
+          className="w-full flex items-center justify-center gap-2 h-12 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 font-black text-sm shadow-lg shadow-lime-950/30 transition-colors"
+        >
+          <Users className="w-5 h-5 text-slate-950" />
+          <span>Mandalo al grupo (WhatsApp)</span>
+        </a>
+
+        <a
           href={waUrl}
           target="_blank"
           rel="noreferrer"
           className="w-full flex items-center justify-center gap-2 h-12 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm shadow-lg shadow-emerald-950/40 transition-colors"
         >
           <MessageCircle className="w-5 h-5 text-white" />
-          <span>{isTransfer ? 'Enviar Comprobante por WhatsApp' : 'Abrir Comprobante en WhatsApp'}</span>
+          <span>{isTransfer ? 'Enviar Comprobante al Club' : 'Abrir Comprobante con el Club'}</span>
         </a>
 
         <div className="flex gap-2">

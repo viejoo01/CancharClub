@@ -36,6 +36,7 @@ import { Card, CardContent } from '@/components/ui/card'
 import { formatARS, getArgentinaTodayIso, getArgentinaTimeStr, buildWhatsAppLink } from '@/lib/utils'
 import { WaitlistModal } from '@/components/public/waitlist-modal'
 import { PlayerBookingsModal } from '@/components/public/player-bookings-modal'
+import { AerialBookingExperience } from '@/components/public/aerial-booking-experience'
 import { toast } from 'sonner'
 import { createClient } from '@/lib/supabase/client'
 import { 
@@ -732,9 +733,9 @@ export default function ClubPublicPage({
   }, [club, geocodedCoords])
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center">
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center overflow-x-hidden">
       {/* Contenedor Mobile First optimizado para Smartphones, Tablets y Notebooks */}
-      <div className="w-full max-w-lg md:max-w-3xl lg:max-w-4xl flex-1 flex flex-col pb-16 border-x border-slate-900 bg-slate-950">
+      <div className="w-full max-w-lg md:max-w-3xl lg:max-w-4xl flex-1 flex flex-col pb-16 border-x border-slate-900 bg-slate-950 min-w-0">
         
         {/* Barra Superior Flotante Mobile */}
         <header className="sticky top-0 z-30 px-4 py-3 flex items-center justify-between border-b border-slate-800/90 bg-slate-950/90 backdrop-blur-md">
@@ -1202,6 +1203,21 @@ export default function ClubPublicPage({
             </div>
           )}
         </section>
+
+        {/* ────────────────────────────────────────────────────────── */}
+        {/* PLANO CENITAL EN VIVO CON ZOOM POR CANCHA                  */}
+        {/* ────────────────────────────────────────────────────────── */}
+        {!isPublicPaused && courtsList.length > 0 && (
+          <AerialBookingExperience
+            club={club}
+            courts={courtsList}
+            selectedDate={selectedDate}
+            allGeneratedSlots={slots}
+            occupiedSlots={occupiedSlots}
+            claimId={activeClaim?.claimId}
+            onSelectCourtFilter={(cid) => setSelectedCourtFilter(cid)}
+          />
+        )}
 
         {/* ────────────────────────────────────────────────────────── */}
         {/* PASO 3: LISTADO DE TURNOS DISPONIBLES                      */}

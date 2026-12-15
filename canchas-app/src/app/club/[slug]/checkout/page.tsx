@@ -19,7 +19,12 @@ import {
   Sparkles,
   Zap,
   Tag,
-  X
+  X,
+  Users,
+  Minus,
+  Plus,
+  Package,
+  UserPlus
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -36,6 +41,7 @@ import {
 import { toast } from 'sonner'
 import type { SportType } from '@/types/database'
 import { getClubBySlug, getClubBankDetails, type ClubData } from '@/config/clubs-catalog'
+import { getDefaultPlayersCount, validateSelectedExtras } from '@/lib/aerial-map-utils'
 import { getClubPublicData } from '@/actions/club.actions'
 import { markWaitlistAsClaimed } from '@/actions/waitlist.actions'
 
@@ -203,6 +209,34 @@ function CheckoutContent({ params }: { params: Promise<{ slug: string }> }) {
     discountArs: number
   } | null>(null)
 
+  // Extras de equipamiento, cálculo por jugador y "Nos faltan jugadores"
+  const [playersCount, setPlayersCount] = useState<number>(() => {
+    const p = Number(searchParams.get('players'))
+    if (Number.isFinite(p) && p >= 2 && p <= 24) return Math.round(p)
+    return getDefaultPlayersCount(sport, courtObj?.specificSport, courtName)
+  })
+  const [missingPlayersCount, setMissingPlayersCount] = useState<number>(() => {
+    const mp = Number(searchParams.get('missingPlayers'))
+    return Number.isFinite(mp) && mp > 0 ? Math.min(6, Math.round(mp)) : 0
+  })
+  const [selectedExtras, setSelectedExtras] = useState<Record<string, number>>(() => {
+    const raw = searchParams.get('extras')
+    if (!raw) return {}
+    try {
+      const parsed = JSON.parse(raw) as Array<{ id?: string; qty?: number }>
+      if (!Array.isArray(parsed)) return {}
+      const map: Record<string, number> = {}
+      for (const item of parsed) {
+        if (item?.id && Number(item.qty) > 0) {
+          map[String(item.id)] = Math.round(Number(item.qty))
+        }
+      }
+      return map
+    } catch {
+      return {}
+    }
+  })
+
   // Método de pago: Por defecto Transferencia directa a la cuenta del club
   const [paymentMethod, setPaymentMethod] = useState<'TRANSFER' | 'MERCADOPAGO'>('TRANSFER')
 
@@ -254,16 +288,34 @@ function CheckoutContent({ params }: { params: Promise<{ slug: string }> }) {
     }
   }, [customerPhone, resolvedTenantId, club?.id])
 
-  // Cálculos dinámicos de montos con Cupón Promocional + Billetera Virtual (espejando fórmula exacta del servidor)
+  // Extras autorizados del club + Cupón Promocional + Billetera Virtual
+  const activeClubExtras = useMemo(
+    () => (club.extras || []).filter((e) => e.isActive !== false && e.priceArs > 0),
+    [club.extras]
+  )
+  const selectedExtrasList = useMemo(
+    () =>
+      Object.entries(selectedExtras)
+        .filter(([, qty]) => qty > 0)
+        .map(([id, qty]) => ({ id, qty })),
+    [selectedExtras]
+  )
+  const validatedExtras = useMemo(
+    () => validateSelectedExtras(activeClubExtras, selectedExtrasList),
+    [activeClubExtras, selectedExtrasList]
+  )
+
   const couponDiscountArs = appliedCoupon ? Math.min(total, Math.max(0, appliedCoupon.discountArs)) : 0
-  const effectiveTotal = Math.max(0, total - couponDiscountArs)
+  const discountedCourtTotal = Math.max(0, total - couponDiscountArs)
+  const effectiveTotal = discountedCourtTotal + validatedExtras.totalExtrasArs
   const depositRatio = total > 0 ? deposit / total : 0.5
-  const baseDeposit = Math.min(effectiveTotal, Math.round(effectiveTotal * depositRatio))
+  const baseDeposit = Math.min(discountedCourtTotal, Math.round(discountedCourtTotal * depositRatio))
 
   const walletAvailable = playerWallet?.balanceArs || 0
   const walletApplied = useWalletCredits ? Math.min(walletAvailable, baseDeposit) : 0
   const payableDeposit = Math.max(0, baseDeposit - walletApplied)
   const remainingAtClub = Math.max(0, effectiveTotal - baseDeposit)
+  const perPlayerArs = playersCount > 0 ? Math.round(effectiveTotal / playersCount) : effectiveTotal
 
   const handleApplyCoupon = async () => {
     const cleanCode = couponInput.trim().toUpperCase()
@@ -399,6 +451,9 @@ function CheckoutContent({ params }: { params: Promise<{ slug: string }> }) {
           claim_id: activeClaimToken,
           wallet_applied_ars: walletApplied > 0 ? walletApplied : undefined,
           coupon_code: appliedCoupon?.code || undefined,
+          selected_extras: selectedExtrasList.length > 0 ? selectedExtrasList : undefined,
+          players_count: playersCount,
+          missing_players: missingPlayersCount > 0 ? missingPlayersCount : undefined,
         },
         (
           courtObj?.slotDurationMinutes === 60
@@ -454,6 +509,11 @@ function CheckoutContent({ params }: { params: Promise<{ slug: string }> }) {
         })
         if (fullAddr) q.set('address', fullAddr)
         if (club.googleMapsUrl) q.set('mapsUrl', club.googleMapsUrl)
+        if (playersCount > 1) q.set('players', String(playersCount))
+        if (missingPlayersCount > 0) q.set('missingPlayers', String(missingPlayersCount))
+        if (validatedExtras.items.length > 0) {
+          q.set('extras', validatedExtras.items.map((i) => `${i.qty}x ${i.name}`).join(', '))
+        }
         return `/reserva/${res.booking_id}/confirmado?${q.toString()}`
       }
 
@@ -585,6 +645,15 @@ function CheckoutContent({ params }: { params: Promise<{ slug: string }> }) {
                 <span>Precio regular de la cancha:</span>
                 <span className="text-slate-200 font-semibold">{formatARS(total)}</span>
               </div>
+              {validatedExtras.totalExtrasArs > 0 && (
+                <div className="flex justify-between text-sky-300 font-medium">
+                  <span className="flex items-center gap-1">
+                    <Package className="w-3 h-3" />
+                    <span>Extras ({validatedExtras.items.map((i) => `${i.qty}x ${i.name}`).join(', ')}):</span>
+                  </span>
+                  <span>+{formatARS(validatedExtras.totalExtrasArs)}</span>
+                </div>
+              )}
               {couponDiscountArs > 0 && appliedCoupon && (
                 <div className="flex justify-between text-emerald-300 font-medium">
                   <span className="flex items-center gap-1">
@@ -597,6 +666,13 @@ function CheckoutContent({ params }: { params: Promise<{ slug: string }> }) {
               <div className="flex justify-between text-slate-400">
                 <span>Saldo restante en recepción:</span>
                 <span className="text-slate-300 font-semibold">{formatARS(remainingAtClub)}</span>
+              </div>
+              <div className="flex justify-between text-slate-400">
+                <span className="flex items-center gap-1">
+                  <Users className="w-3 h-3 text-emerald-400" />
+                  <span>Sale por jugador ({playersCount}):</span>
+                </span>
+                <span className="text-emerald-300 font-bold font-mono">{formatARS(perPlayerArs)} c/u</span>
               </div>
               {walletApplied > 0 && (
                 <div className="flex justify-between text-teal-300 font-medium">
@@ -773,6 +849,111 @@ function CheckoutContent({ params }: { params: Promise<{ slug: string }> }) {
                 />
               </div>
             </div>
+          </div>
+        </div>
+
+        {/* Billetera Virtual + Extras + Split de Jugadores */}
+        <div className="mt-3 p-3.5 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-3">
+          {activeClubExtras.length > 0 && (
+            <div className="space-y-2 pb-2.5 border-b border-slate-800">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                <Package className="w-3 h-3 text-emerald-400" />
+                <span>¿Sumás equipamiento opcional?</span>
+              </span>
+              {activeClubExtras.map((ex) => {
+                const qty = selectedExtras[ex.id] || 0
+                const max = ex.pricingMode === 'FLAT' ? 1 : Math.max(1, ex.maxQty || 4)
+                return (
+                  <div key={ex.id} className="flex items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0">
+                      <span className="font-semibold text-slate-200 block truncate">{ex.name}</span>
+                      <span className="text-[10px] text-emerald-400 font-mono">
+                        +{formatARS(ex.priceArs)} {ex.pricingMode === 'PER_UNIT' ? 'c/u' : 'fijo'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedExtras((prev) => ({ ...prev, [ex.id]: Math.max(0, (prev[ex.id] || 0) - 1) }))
+                        }
+                        className="w-7 h-7 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 flex items-center justify-center cursor-pointer"
+                      >
+                        <Minus className="w-3 h-3" />
+                      </button>
+                      <span className="w-5 text-center font-mono font-bold text-white">{qty}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedExtras((prev) => ({ ...prev, [ex.id]: Math.min(max, (prev[ex.id] || 0) + 1) }))
+                        }
+                        className="w-7 h-7 rounded-lg bg-slate-950 border border-slate-700 text-emerald-400 flex items-center justify-center cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-slate-300 flex items-center gap-1.5">
+              <Users className="w-3.5 h-3.5 text-emerald-400" />
+              Jugadores para dividir ({formatARS(perPlayerArs)} c/u)
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setPlayersCount((p) => Math.max(2, p - 1))}
+                className="w-7 h-7 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 flex items-center justify-center cursor-pointer"
+              >
+                <Minus className="w-3 h-3" />
+              </button>
+              <span className="w-5 text-center font-mono font-bold text-white">{playersCount}</span>
+              <button
+                type="button"
+                onClick={() => setPlayersCount((p) => Math.min(24, p + 1))}
+                className="w-7 h-7 rounded-lg bg-slate-950 border border-slate-700 text-emerald-400 flex items-center justify-center cursor-pointer"
+              >
+                <Plus className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 text-xs pt-2 border-t border-slate-800/80">
+            <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={missingPlayersCount > 0}
+                onChange={(e) => setMissingPlayersCount(e.target.checked ? 2 : 0)}
+                className="w-4 h-4 accent-emerald-500 rounded cursor-pointer"
+              />
+              <span className="flex items-center gap-1 font-semibold">
+                <UserPlus className="w-3.5 h-3.5 text-sky-400" />
+                Nos faltan jugadores (avisar al club)
+              </span>
+            </label>
+            {missingPlayersCount > 0 && (
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setMissingPlayersCount((n) => Math.max(1, n - 1))}
+                  className="w-6 h-6 rounded bg-slate-950 border border-slate-700 text-slate-300 flex items-center justify-center cursor-pointer"
+                >
+                  <Minus className="w-3 h-3" />
+                </button>
+                <span className="w-5 text-center font-mono font-bold text-sky-300">{missingPlayersCount}</span>
+                <button
+                  type="button"
+                  onClick={() => setMissingPlayersCount((n) => Math.min(6, n + 1))}
+                  className="w-6 h-6 rounded bg-slate-950 border border-slate-700 text-sky-300 flex items-center justify-center cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                </button>
+              </div>
+            )}
           </div>
         </div>
 

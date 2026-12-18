@@ -25,20 +25,14 @@ export interface TenantPaymentSettings {
   whatsappPhone?: string
   paymentMethods: ('TRANSFER' | 'MERCADOPAGO')[]
   mpConnected: boolean
+  mpConnectedViaOAuth?: boolean
   mpCollectorId?: string | null
   mpPublicKey?: string | null
   transferConfirmationMode: 'MANUAL' | 'AUTO'
 }
 
-const paymentSettingsCache = new Map<string, { data: TenantPaymentSettings; expiresAt: number }>()
-
-async function invalidatePaymentSettingsCache(tenantId?: string | null) {
-  if (tenantId) paymentSettingsCache.delete(tenantId)
-  else paymentSettingsCache.clear()
-}
-
 /**
- * Obtiene la configuración de cobro y datos bancarios del club.
+ * Obtiene la configuración de cobro y datos bancarios del club directamente desde PostgreSQL.
  * Si tenantId no se suministra, se auto-resuelve desde el usuario, cookies o BD.
  */
 export async function getTenantPaymentSettings(tenantId?: string | null): Promise<TenantPaymentSettings | null> {
@@ -49,15 +43,10 @@ export async function getTenantPaymentSettings(tenantId?: string | null): Promis
     const authCheck = await assertTenantMember(effectiveTenantId)
     if (!authCheck.authorized) return null
 
-    const cached = paymentSettingsCache.get(effectiveTenantId)
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached.data
-    }
-
     const supabase = await createServiceClient()
     const { data: tenant, error } = await supabase
       .from('tenants')
-      .select('id, name, bank_name, bank_account_holder, bank_cbu, bank_alias, bank_cuit, phone_whatsapp, payment_methods, mp_access_token, mp_public_key, mp_collector_id, subscription_status, description')
+      .select('id, name, bank_name, bank_account_holder, bank_cbu, bank_alias, bank_cuit, phone_whatsapp, payment_methods, mp_access_token, mp_refresh_token, mp_public_key, mp_collector_id, subscription_status, description')
       .eq('id', effectiveTenantId)
       .maybeSingle()
 
@@ -67,6 +56,7 @@ export async function getTenantPaymentSettings(tenantId?: string | null): Promis
     }
 
     const mpConnected = Boolean(tenant.mp_access_token)
+    const mpConnectedViaOAuth = Boolean(tenant.mp_access_token && tenant.mp_refresh_token)
     const paymentMethods: ('TRANSFER' | 'MERCADOPAGO')[] = ['TRANSFER']
     if (mpConnected) {
       paymentMethods.push('MERCADOPAGO')
@@ -82,7 +72,7 @@ export async function getTenantPaymentSettings(tenantId?: string | null): Promis
     }
     const transferConfirmationMode: 'MANUAL' | 'AUTO' = meta.transfer_confirmation_mode === 'AUTO' ? 'AUTO' : 'MANUAL'
 
-    const result: TenantPaymentSettings = {
+    return {
       tenantId: tenant.id,
       clubName: tenant.name || 'Mi Club',
       bankName: tenant.bank_name || '',
@@ -93,13 +83,11 @@ export async function getTenantPaymentSettings(tenantId?: string | null): Promis
       whatsappPhone: cleanWhatsapp,
       paymentMethods,
       mpConnected,
+      mpConnectedViaOAuth,
       mpCollectorId: tenant.mp_collector_id,
       mpPublicKey: tenant.mp_public_key,
       transferConfirmationMode,
     }
-
-    paymentSettingsCache.set(effectiveTenantId, { data: result, expiresAt: Date.now() + 60000 })
-    return result
   } catch (err) {
     console.error('[getTenantPaymentSettings] Error:', err)
     return null
@@ -214,7 +202,6 @@ export async function saveTenantBankSettings(
       return { success: false, error: 'No se encontró la fila del club en la base de datos' }
     }
 
-    invalidatePaymentSettingsCache(effectiveTenantId)
     revalidatePath('/dashboard/cobros')
     revalidatePath('/dashboard/caja')
     revalidatePath('/club/[slug]', 'page')
@@ -319,7 +306,6 @@ export async function saveTenantMpCredentials(
       return { success: false, error: error.message }
     }
 
-    invalidatePaymentSettingsCache(effectiveTenantId)
     revalidatePath('/dashboard/cobros')
     revalidatePath('/dashboard/caja')
     revalidatePath('/club/[slug]', 'page')
@@ -351,6 +337,7 @@ export async function disconnectTenantMpAccount(tenantId: string | null | undefi
       .from('tenants')
       .update({
         mp_access_token: null,
+        mp_refresh_token: null,
         mp_public_key: null,
         mp_collector_id: null,
         mp_connected_at: null,
@@ -364,7 +351,6 @@ export async function disconnectTenantMpAccount(tenantId: string | null | undefi
       return { success: false, error: error.message }
     }
 
-    invalidatePaymentSettingsCache(effectiveTenantId)
     revalidatePath('/dashboard/cobros')
     revalidatePath('/club/[slug]', 'page')
     return { success: true }

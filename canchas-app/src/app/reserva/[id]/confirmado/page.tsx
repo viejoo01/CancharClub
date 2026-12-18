@@ -24,7 +24,11 @@ import { Badge } from '@/components/ui/badge'
 import { formatARS, buildWhatsAppLink, getArgentinaTodayIso } from '@/lib/utils'
 import { buildGoogleCalendarLink, downloadIcs } from '@/lib/calendar'
 import { toast } from 'sonner'
-import { getBookingPublicReceipt, type PublicBookingReceipt } from '@/actions/booking.actions'
+import {
+  getBookingPublicReceipt,
+  verifyBookingMercadoPagoReturn,
+  type PublicBookingReceipt,
+} from '@/actions/booking.actions'
 
 function formatFriendlyDate(rawDate?: string | null): string {
   if (!rawDate) return ''
@@ -80,18 +84,45 @@ function ConfirmationContent({ bookingId }: { bookingId: string }) {
   useEffect(() => {
     if (!bookingId) return
     let isMounted = true
-    getBookingPublicReceipt(bookingId)
-      .then(res => {
+
+    const mpPaymentId = (
+      searchParams.get('payment_id') ||
+      searchParams.get('collection_id') ||
+      ''
+    ).trim()
+    const mpStatus = (
+      searchParams.get('status') ||
+      searchParams.get('collection_status') ||
+      ''
+    )
+      .trim()
+      .toLowerCase()
+
+    const shouldVerifyMp =
+      /^\d{5,30}$/.test(mpPaymentId) &&
+      mpStatus !== 'rejected' &&
+      mpStatus !== 'failure'
+
+    const syncThenLoadReceipt = async () => {
+      if (shouldVerifyMp) {
+        try {
+          await verifyBookingMercadoPagoReturn(bookingId, mpPaymentId)
+        } catch {}
+      }
+      try {
+        const res = await getBookingPublicReceipt(bookingId)
         if (isMounted && res.success && res.data) {
           setReceipt(res.data)
         }
-      })
-      .catch(() => {})
+      } catch {}
+    }
+
+    void syncThenLoadReceipt()
 
     return () => {
       isMounted = false
     }
-  }, [bookingId])
+  }, [bookingId, searchParams])
 
   const clubName = receipt?.clubName || searchParams.get('club') || 'Club Deportivo'
   const courtName = receipt?.courtName || searchParams.get('court') || 'Cancha'

@@ -1302,10 +1302,13 @@ export async function validateAndRegisterCardWithMercadoPago(
         payer_email: payerEmail,
         card_token_id: cardToken.id,
         status: 'authorized',
-      }
+      },
+      requestOptions: {
+        idempotencyKey: `preapproval_${tenantId}_${cardToken.id.slice(0, 16)}`,
+      },
     })
 
-    if (preRes?.id && (preRes.status === 'authorized' || !preRes.status || preRes.status === 'pending')) {
+    if (preRes?.id && preRes.status === 'authorized') {
       preapprovalId = preRes.id
       console.log(`[validateAndRegisterCardWithMercadoPago] Suscripción PreApproval oficial creada en Mercado Pago: ${preRes.id}`)
     } else {
@@ -1802,7 +1805,7 @@ export async function createReactivationPreferenceAction(tenantId: string) {
   const amountToPay = Math.max(15, details.reactivation.totalAmount || 15)
 
   const mpToken = process.env.MP_SUPERADMIN_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'
+  const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://www.cancharclub.com.ar'
 
   if (!mpToken || mpToken.startsWith('TEST-0000000000000000')) {
     if (process.env.NODE_ENV === 'production') {
@@ -1865,8 +1868,8 @@ export async function createReactivationPreferenceAction(tenantId: string) {
     return {
       success: false,
       error: err instanceof Error ? err.message : 'Error al conectar con Mercado Pago',
-      initPoint: `${appUrl}/dashboard/plan?reactivation_simulated=true&tenant_id=${tenantId}&amount=${amountToPay}&days=${details.reactivation.daysOverdue}`,
-      isSimulated: true,
+      initPoint: null,
+      isSimulated: false,
       amountToPay,
       reactivation: details.reactivation,
     }

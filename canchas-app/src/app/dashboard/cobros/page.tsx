@@ -31,6 +31,7 @@ import {
   saveTenantMpCredentials,
   disconnectTenantMpAccount
 } from '@/actions/tenant-payment-settings.actions'
+import { getMpOAuthConnectUrl } from '@/actions/mp-marketplace.actions'
 import { useTenantId, useUserRole } from '@/hooks/use-tenant-id'
 import { setGlobalCachedTenantId } from '@/providers/tenant-provider'
 
@@ -63,16 +64,47 @@ export default function CobrosConfigPage() {
 
   // Mercado Pago del Club
   const [mpConnected, setMpConnected] = useState(() => Boolean(cached?.mpConnected))
+  const [mpConnectedViaOAuth, setMpConnectedViaOAuth] = useState(() => Boolean(cached?.mpConnectedViaOAuth))
   const [mpCollectorId, setMpCollectorId] = useState<string | null>(() => cached?.mpCollectorId || null)
   const [mpPublicKey, setMpPublicKey] = useState<string | null>(() => cached?.mpPublicKey || null)
   const [mpAccessTokenInput, setMpAccessTokenInput] = useState('')
   const [mpPublicKeyInput, setMpPublicKeyInput] = useState('')
   const [savingMp, setSavingMp] = useState(false)
+  const [connectingOAuth, setConnectingOAuth] = useState(false)
+  const [showManualMpForm, setShowManualMpForm] = useState(false)
   const [disconnectingMp, setDisconnectingMp] = useState(false)
 
-  // Selector de Sección y Banner
-  const [activeCobroTab, setActiveCobroTab] = useState<'BANK' | 'MERCADOPAGO'>('BANK')
+  // Selector de Sección y Banner (soporta ?tab=mercadopago tras retorno OAuth)
+  const [activeCobroTab, setActiveCobroTab] = useState<'BANK' | 'MERCADOPAGO'>(() => {
+    if (typeof window !== 'undefined') {
+      const sp = new URLSearchParams(window.location.search)
+      if (sp.get('tab') === 'mercadopago' || sp.has('mp_connected') || sp.has('mp_error')) {
+        return 'MERCADOPAGO'
+      }
+    }
+    return 'BANK'
+  })
   const [showGuaranteeBanner, setShowGuaranteeBanner] = useState(false)
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const sp = new URLSearchParams(window.location.search)
+    const connected = sp.get('mp_connected')
+    const mpErr = sp.get('mp_error')
+    if (connected === 'true') {
+      toast.success('¡Mercado Pago conectado mediante OAuth oficial!', {
+        description: 'Ya podés cobrar señas online con validación automática 100% directo a tu cuenta.',
+      })
+      sp.delete('mp_connected')
+      window.history.replaceState({}, '', `${window.location.pathname}${sp.toString() ? `?${sp.toString()}` : ''}`)
+    } else if (mpErr) {
+      toast.error('No se pudo vincular Mercado Pago por OAuth', {
+        description: `Detalle: ${mpErr}. Volvé a intentarlo o usá configuración avanzada.`,
+      })
+      sp.delete('mp_error')
+      window.history.replaceState({}, '', `${window.location.pathname}${sp.toString() ? `?${sp.toString()}` : ''}`)
+    }
+  }, [])
 
   const draftKey = tenantId ? `canchar_draft_bank_settings_${tenantId}` : 'canchar_draft_bank_settings'
 
@@ -92,6 +124,7 @@ export default function CobrosConfigPage() {
           const hasDbData = Boolean(settings.accountHolder && (settings.alias || settings.cbu))
           setIsSavedInDb(hasDbData)
           setMpConnected(settings.mpConnected)
+          setMpConnectedViaOAuth(Boolean(settings.mpConnectedViaOAuth))
           setMpCollectorId(settings.mpCollectorId || null)
           setMpPublicKey(settings.mpPublicKey || null)
 
@@ -624,15 +657,15 @@ export default function CobrosConfigPage() {
 
       {/* ─── 2. MERCADO PAGO DEL CLUB (SEÑAS AUTOMÁTICAS 24HS) ─── */}
       {activeCobroTab === 'MERCADOPAGO' && (
-      <Card className="border-slate-800 bg-slate-900/80 rounded-2xl overflow-hidden shadow-lg animate-in fade-in duration-200">
-        <CardHeader className="border-b border-slate-800 pb-4">
-          <div className="flex items-center justify-between">
+      <Card className="border-white/[0.08] bg-[#0C1220] rounded-2xl overflow-hidden shadow-lg animate-in fade-in duration-200">
+        <CardHeader className="border-b border-white/[0.08] pb-4">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2.5">
               <div className="w-8 h-8 rounded-lg bg-sky-500/20 flex items-center justify-center text-sky-400">
                 <CreditCard className="w-4 h-4" />
               </div>
               <div>
-                <CardTitle className="text-base font-bold text-white">
+                <CardTitle className="font-display text-base font-bold text-white">
                   Cobros Online con Mercado Pago (Señas Automáticas)
                 </CardTitle>
                 <CardDescription className="text-xs text-slate-400">
@@ -644,7 +677,7 @@ export default function CobrosConfigPage() {
               {mpConnected ? (
                 <Badge className="bg-emerald-500/20 text-emerald-300 border-emerald-500/40 text-[11px] font-bold flex items-center gap-1">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                  Conectado Directo
+                  {mpConnectedViaOAuth ? 'Conectado por OAuth Oficial' : 'Conectado (Token Manual)'}
                 </Badge>
               ) : (
                 <Badge className="bg-slate-800 text-slate-400 border-slate-700 text-[11px]">
@@ -657,146 +690,249 @@ export default function CobrosConfigPage() {
 
         <CardContent className="p-5 space-y-4">
           {mpConnected ? (
-            <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
-                    <span className="text-xs font-bold text-white">Cuenta de Mercado Pago Activa</span>
+            <div className="space-y-3">
+              <div className="p-4 rounded-xl bg-[#080D18] border border-white/[0.08] space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
+                      <span className="text-xs font-bold text-white">
+                        {mpConnectedViaOAuth
+                          ? 'Cuenta Mercado Pago conectada por OAuth Oficial (Auto-renovación 180d)'
+                          : 'Cuenta Mercado Pago conectada mediante token manual'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      Las señas cobradas por Mercado Pago ingresan 100% directo a tu cuenta (0% comisión de plataforma).
+                    </p>
+                    {mpCollectorId && (
+                      <span className="text-[10px] font-mono text-slate-400 block tabular-nums">
+                        Collector ID: <span className="text-slate-300">{mpCollectorId}</span>
+                        {mpPublicKey && ` • Public Key: ${mpPublicKey.slice(0, 12)}...`}
+                      </span>
+                    )}
                   </div>
-                  <p className="text-[11px] text-slate-400">
-                    Las señas cobradas por Mercado Pago ingresan 100% directo a tu cuenta de Mercado Pago.
-                  </p>
-                  {mpCollectorId && (
-                    <span className="text-[10px] font-mono text-slate-400 block">
-                      Collector ID: <span className="text-slate-300">{mpCollectorId}</span>
-                      {mpPublicKey && ` • Public Key: ${mpPublicKey.slice(0, 12)}...`}
-                    </span>
-                  )}
+                  <div className="flex items-center gap-2 flex-wrap shrink-0">
+                    {!mpConnectedViaOAuth && tenantId && (
+                      <Button
+                        type="button"
+                        disabled={connectingOAuth}
+                        onClick={async () => {
+                          setConnectingOAuth(true)
+                          try {
+                            const url = await getMpOAuthConnectUrl(tenantId)
+                            window.location.href = url
+                          } catch (err) {
+                            toast.error(err instanceof Error ? err.message : 'No se pudo iniciar la conexión OAuth')
+                            setConnectingOAuth(false)
+                          }
+                        }}
+                        className="h-9 px-3.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold gap-1.5 cursor-pointer"
+                      >
+                        {connectingOAuth ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Link2 className="w-3.5 h-3.5" />}
+                        <span>Migrar a OAuth 1-Clic</span>
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      onClick={async () => {
+                        if (!confirm('¿Seguro que deseas desvincular Mercado Pago? Los jugadores solo podrán abonar por transferencia.')) {
+                          return
+                        }
+                        setDisconnectingMp(true)
+                        try {
+                          const res = await disconnectTenantMpAccount(tenantId)
+                          if (res.success) {
+                            toast.success('Mercado Pago desvinculado')
+                            setMpConnected(false)
+                            setMpConnectedViaOAuth(false)
+                            setMpCollectorId(null)
+                            setMpPublicKey(null)
+                          } else {
+                            toast.error(res.error || 'Error al desvincular')
+                          }
+                        } catch {
+                          toast.error('Error al desvincular cuenta')
+                        } finally {
+                          setDisconnectingMp(false)
+                        }
+                      }}
+                      disabled={disconnectingMp}
+                      variant="outline"
+                      className="h-9 px-4 rounded-xl border-rose-500/30 text-rose-400 hover:bg-rose-950/30 text-xs font-semibold gap-1.5 shrink-0 cursor-pointer"
+                    >
+                      {disconnectingMp ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Unlink className="w-3.5 h-3.5" />}
+                      <span>Desvincular Cuenta</span>
+                    </Button>
+                  </div>
                 </div>
-                <Button
-                  type="button"
-                  onClick={async () => {
-                    if (!confirm('¿Seguro que deseas desvincular Mercado Pago? Los jugadores solo podrán abonar por transferencia.')) {
-                      return
-                    }
-                    setDisconnectingMp(true)
-                    try {
-                      const res = await disconnectTenantMpAccount(tenantId)
-                      if (res.success) {
-                        toast.success('Mercado Pago desvinculado')
-                        setMpConnected(false)
-                        setMpCollectorId(null)
-                        setMpPublicKey(null)
-                      } else {
-                        toast.error(res.error || 'Error al desvincular')
-                      }
-                    } catch {
-                      toast.error('Error al desvincular cuenta')
-                    } finally {
-                      setDisconnectingMp(false)
-                    }
-                  }}
-                  disabled={disconnectingMp}
-                  variant="outline"
-                  className="h-9 px-4 rounded-xl border-rose-500/30 text-rose-400 hover:bg-rose-950/30 text-xs font-semibold gap-1.5 shrink-0"
-                >
-                  {disconnectingMp ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Unlink className="w-3.5 h-3.5" />}
-                  <span>Desvincular Cuenta</span>
-                </Button>
               </div>
+
+              {!mpConnectedViaOAuth && (
+                <div className="p-3.5 rounded-xl bg-amber-950/25 border border-amber-500/30 text-xs text-amber-200/90 space-y-1">
+                  <p className="font-bold text-amber-300">Recomendación: conectá con OAuth 1-Clic</p>
+                  <p className="text-[11px] text-amber-200/75 leading-relaxed">
+                    Al usar OAuth oficial de CancharClub tu token se renueva automáticamente cada 180 días y los webhooks de confirmación se validan con firma criptográfica de la plataforma.
+                  </p>
+                </div>
+              )}
             </div>
           ) : (
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault()
-                if (!mpAccessTokenInput.trim()) {
-                  toast.error('Por favor ingresá tu Access Token de Producción')
-                  return
-                }
-                setSavingMp(true)
-                try {
-                  const res = await saveTenantMpCredentials(tenantId, {
-                    accessToken: mpAccessTokenInput.trim(),
-                    publicKey: mpPublicKeyInput.trim() || undefined,
-                  })
-                  if (res.success) {
-                    toast.success(`¡Mercado Pago vinculado exitosamente${res.accountName ? ` (${res.accountName})` : ''}!`)
-                    setMpConnected(true)
-                    setMpCollectorId(res.collectorId || null)
-                    setMpAccessTokenInput('')
-                    setMpPublicKeyInput('')
-                  } else {
-                    toast.error(res.error || 'Error al vincular Mercado Pago')
-                  }
-                } catch {
-                  toast.error('Error al conectar con Mercado Pago')
-                } finally {
-                  setSavingMp(false)
-                }
-              }}
-              className="space-y-4"
-            >
-              <div className="p-3.5 rounded-xl bg-sky-950/20 border border-sky-500/30 text-xs text-slate-300 space-y-1">
-                <span className="font-bold text-sky-300 flex items-center gap-1.5">
-                  <ShieldCheck className="w-4 h-4 text-sky-400" />
-                  Acreditación directa en tu cuenta bancaria o de Mercado Pago
-                </span>
-                <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Ingresá tus credenciales de producción de Mercado Pago Developers. El sistema las validará en tiempo real con la API de Mercado Pago y las resguardará con encriptación estricta.
-                </p>
-              </div>
+            <div className="space-y-4">
+              {/* Opción Principal Recomendada: OAuth 1-Clic */}
+              <div className="p-4 sm:p-5 rounded-2xl bg-linear-to-br from-sky-950/40 via-[#080D18] to-emerald-950/25 border border-sky-500/35 space-y-3.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-display text-sm font-black text-white">
+                        Conectar con Mercado Pago en 1 clic
+                      </span>
+                      <Badge className="bg-lime-400/15 text-lime-300 border-lime-400/30 text-[10px] font-bold">
+                        Recomendado · OAuth Oficial
+                      </Badge>
+                    </div>
+                    <p className="text-xs text-slate-300 leading-relaxed">
+                      Iniciá sesión directamente en tu cuenta de Mercado Pago sin copiar claves técnicas. Las señas se acreditan al instante 100% en tu cuenta (0% comisión) con confirmación automática de turnos.
+                    </p>
+                  </div>
 
-              <div className="space-y-3">
-                <div className="space-y-1.5">
-                  <Label htmlFor="mpAccessToken" className="text-xs font-semibold text-slate-300 flex items-center justify-between">
-                    <span>Access Token de Producción (APP_USR-...) *</span>
-                    <a
-                      href="https://www.mercadopago.com.ar/developers/panel/app"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-[10px] text-sky-400 hover:underline flex items-center gap-0.5"
-                    >
-                      <span>Obtener en MP Developers</span>
-                      <ExternalLink className="w-3 h-3" />
-                    </a>
-                  </Label>
-                  <Input
-                    id="mpAccessToken"
-                    type="password"
-                    value={mpAccessTokenInput}
-                    onChange={(e) => setMpAccessTokenInput(e.target.value)}
-                    placeholder="APP_USR-xxxxxxxxxxxxxxxx-xxxxxx-xxxxxxxxxxxxxxxx-xxxxxxxx"
-                    className="h-10 rounded-xl bg-slate-950 border-slate-800 text-xs font-mono text-slate-200 focus:border-sky-500"
-                    required
-                  />
+                  <Button
+                    type="button"
+                    disabled={connectingOAuth || !tenantId}
+                    onClick={async () => {
+                      if (!tenantId) {
+                        toast.error('Todavía no se identificó el club activo. Reintentá en un instante.')
+                        return
+                      }
+                      setConnectingOAuth(true)
+                      try {
+                        const oauthUrl = await getMpOAuthConnectUrl(tenantId)
+                        window.location.href = oauthUrl
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'No se pudo generar el enlace de Mercado Pago')
+                        setConnectingOAuth(false)
+                      }
+                    }}
+                    className="h-11 px-5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-black text-xs shadow-lg shadow-sky-950/40 gap-2 shrink-0 cursor-pointer"
+                  >
+                    {connectingOAuth ? <Loader2 className="w-4 h-4 animate-spin" /> : <Link2 className="w-4 h-4" />}
+                    <span>Conectar Mercado Pago</span>
+                  </Button>
                 </div>
 
-                <div className="space-y-1.5">
-                  <Label htmlFor="mpPublicKey" className="text-xs font-semibold text-slate-300">
-                    Public Key de Producción (Opcional)
-                  </Label>
-                  <Input
-                    id="mpPublicKey"
-                    value={mpPublicKeyInput}
-                    onChange={(e) => setMpPublicKeyInput(e.target.value)}
-                    placeholder="APP_USR-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-                    className="h-10 rounded-xl bg-slate-950 border-slate-800 text-xs font-mono text-slate-200 focus:border-sky-500"
-                  />
+                <div className="flex items-center flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-400 pt-1 border-t border-white/[0.06]">
+                  <span className="flex items-center gap-1">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                    Webhooks con firma verificada
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <Zap className="w-3.5 h-3.5 text-lime-400" />
+                    Renovación automática cada 180 días
+                  </span>
                 </div>
               </div>
 
-              <div className="pt-2 flex justify-end">
-                <Button
-                  type="submit"
-                  disabled={savingMp}
-                  className="h-10 px-5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs shadow-md shadow-sky-950/40 gap-1.5"
+              {/* Opción Secundaria Colapsable: Token Manual */}
+              <div className="rounded-xl border border-white/[0.08] bg-[#080D18]/70 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowManualMpForm((prev) => !prev)}
+                  className="w-full px-4 py-3 flex items-center justify-between text-xs font-semibold text-slate-400 hover:text-white transition-colors cursor-pointer"
                 >
-                  {savingMp ? <Loader2 className="w-4 h-4 animate-spin" /> : <Link2 className="w-4 h-4" />}
-                  <span>Vincular Cuenta de Mercado Pago</span>
-                </Button>
+                  <span>Configuración avanzada (pegar Access Token manualmente)</span>
+                  {showManualMpForm ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                </button>
+
+                {showManualMpForm && (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault()
+                      if (!mpAccessTokenInput.trim()) {
+                        toast.error('Por favor ingresá tu Access Token de Producción')
+                        return
+                      }
+                      setSavingMp(true)
+                      try {
+                        const res = await saveTenantMpCredentials(tenantId, {
+                          accessToken: mpAccessTokenInput.trim(),
+                          publicKey: mpPublicKeyInput.trim() || undefined,
+                        })
+                        if (res.success) {
+                          toast.success(`¡Mercado Pago vinculado exitosamente${res.accountName ? ` (${res.accountName})` : ''}!`)
+                          setMpConnected(true)
+                          setMpConnectedViaOAuth(false)
+                          setMpCollectorId(res.collectorId || null)
+                          setMpAccessTokenInput('')
+                          setMpPublicKeyInput('')
+                        } else {
+                          toast.error(res.error || 'Error al vincular Mercado Pago')
+                        }
+                      } catch {
+                        toast.error('Error al conectar con Mercado Pago')
+                      } finally {
+                        setSavingMp(false)
+                      }
+                    }}
+                    className="p-4 pt-2 border-t border-white/[0.06] space-y-4"
+                  >
+                    <div className="p-3 rounded-xl bg-amber-950/20 border border-amber-500/25 text-[11px] text-amber-200/80 leading-relaxed">
+                      Usá este modo solo si necesitás cargar credenciales de una aplicación propia de Mercado Pago Developers. Para la mayoría de los clubes, recomendamos usar <strong>Conectar en 1 clic</strong> arriba.
+                    </div>
+
+                    <div className="space-y-3">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="mpAccessToken" className="text-xs font-semibold text-slate-300 flex items-center justify-between">
+                          <span>Access Token de Producción (APP_USR-...) *</span>
+                          <a
+                            href="https://www.mercadopago.com.ar/developers/panel/app"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[10px] text-sky-400 hover:underline flex items-center gap-0.5"
+                          >
+                            <span>Obtener en MP Developers</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        </Label>
+                        <Input
+                          id="mpAccessToken"
+                          type="password"
+                          value={mpAccessTokenInput}
+                          onChange={(e) => setMpAccessTokenInput(e.target.value)}
+                          placeholder="APP_USR-xxxxxxxxxxxxxxxx-xxxxxx-xxxxxxxxxxxxxxxx-xxxxxxxx"
+                          className="h-10 rounded-xl bg-slate-950 border-slate-800 text-xs font-mono text-slate-200 focus:border-sky-500"
+                          required
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <Label htmlFor="mpPublicKey" className="text-xs font-semibold text-slate-300">
+                          Public Key de Producción (Opcional)
+                        </Label>
+                        <Input
+                          id="mpPublicKey"
+                          value={mpPublicKeyInput}
+                          onChange={(e) => setMpPublicKeyInput(e.target.value)}
+                          placeholder="APP_USR-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                          className="h-10 rounded-xl bg-slate-950 border-slate-800 text-xs font-mono text-slate-200 focus:border-sky-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="pt-1 flex justify-end">
+                      <Button
+                        type="submit"
+                        disabled={savingMp}
+                        variant="outline"
+                        className="h-9 px-4 rounded-xl border-sky-500/40 text-sky-300 hover:bg-sky-950/30 font-bold text-xs gap-1.5 cursor-pointer"
+                      >
+                        {savingMp ? <Loader2 className="w-4 h-4 animate-spin" /> : <Link2 className="w-4 h-4" />}
+                        <span>Guardar Token Manual</span>
+                      </Button>
+                    </div>
+                  </form>
+                )}
               </div>
-            </form>
+            </div>
           )}
         </CardContent>
       </Card>

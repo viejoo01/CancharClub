@@ -3065,3 +3065,227 @@ export async function checkInTotemBooking(params: {
     return { success: false, error: msg }
   }
 }
+
+// ─── ACTION: Verificación Sincrónica de Retorno Mercado Pago (Jugador → Club) ─
+
+export async function verifyBookingMercadoPagoReturn(
+  bookingId: string,
+  paymentId: string
+): Promise<{
+  success: boolean
+  confirmed: boolean
+  alreadyConfirmed?: boolean
+  status?: string
+  error?: string
+}> {
+  try {
+    const cleanBookingId = typeof bookingId === 'string' ? bookingId.trim() : ''
+    const cleanPaymentId = typeof paymentId === 'string' ? paymentId.trim() : ''
+
+    if (!isValidUuid(cleanBookingId)) {
+      return { success: false, confirmed: false, error: 'Reserva inválida' }
+    }
+    if (!/^\d{5,30}$/.test(cleanPaymentId)) {
+      return { success: false, confirmed: false, error: 'Identificador de pago Mercado Pago inválido' }
+    }
+
+    const supabase = await createServiceClient()
+    const { data: booking, error: bErr } = await supabase
+      .from('bookings')
+      .select('id, tenant_id, status, price_total_cents, deposit_cents, staff_deposit_amount_cents, redis_lock_key, staff_notes, mp_payment_id, customer_name')
+      .eq('id', cleanBookingId)
+      .maybeSingle()
+
+    if (bErr || !booking) {
+      return { success: false, confirmed: false, error: 'Reserva no encontrada' }
+    }
+
+    const currentStatus = String(booking.status || '').toLowerCase()
+    if (
+      currentStatus === 'confirmed' ||
+      currentStatus === 'deposit_paid' ||
+      booking.mp_payment_id === cleanPaymentId
+    ) {
+      return { success: true, confirmed: true, alreadyConfirmed: true, status: booking.status }
+    }
+
+    // Seguridad: usar exclusivamente el token propio del club (NUNCA el del Superadmin)
+    let mpToken = await getOrRefreshTenantMpToken(booking.tenant_id)
+    if (!mpToken) {
+      const { data: tenantRow } = await supabase
+        .from('tenants')
+        .select('mp_access_token')
+        .eq('id', booking.tenant_id)
+        .maybeSingle()
+      mpToken = decryptSecretToken(tenantRow?.mp_access_token)
+    }
+
+    if (!mpToken || mpToken.startsWith('TEST-0000000000000000')) {
+      return { success: false, confirmed: false, error: 'El club no tiene credenciales activas de Mercado Pago' }
+    }
+
+    const mpRes = await fetch(
+      `https://api.mercadopago.com/v1/payments/${encodeURIComponent(cleanPaymentId)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${mpToken}`,
+          'Content-Type': 'application/json',
+        },
+        cache: 'no-store',
+      }
+    )
+
+    if (!mpRes.ok) {
+      return { success: false, confirmed: false, error: `Error consultando pago en Mercado Pago (HTTP ${mpRes.status})` }
+    }
+
+    const mpPayment = (await mpRes.json()) as {
+      id?: string | number
+      status?: string
+      status_detail?: string
+      transaction_amount?: number
+      external_reference?: string | null
+      date_approved?: string | null
+    }
+
+    const mpStatus = String(mpPayment.status || '').toLowerCase()
+    const mpStatusDetail = String(mpPayment.status_detail || '').toLowerCase()
+    const normalizedRef = String(mpPayment.external_reference || '')
+      .replace(/^cancharclub_booking_/, '')
+      .trim()
+
+    if (normalizedRef !== booking.id) {
+      return {
+        success: false,
+        confirmed: false,
+        status: mpPayment.status,
+        error: 'El pago verificado no corresponde a esta reserva.',
+      }
+    }
+
+    if (mpStatus !== 'approved' || mpStatusDetail !== 'accredited') {
+      return {
+        success: false,
+        confirmed: false,
+        status: mpPayment.status,
+        error: `Pago no acreditado todavía (${mpStatus || 'desconocido'}).`,
+      }
+    }
+
+    const { data: alreadyRecorded } = await supabase
+      .from('booking_payments')
+      .select('id')
+      .eq('mp_payment_id', cleanPaymentId)
+      .maybeSingle()
+
+    if (alreadyRecorded) {
+      return { success: true, confirmed: true, alreadyConfirmed: true, status: 'confirmed' }
+    }
+
+    const paidAmountArs = Number(mpPayment.transaction_amount || 0)
+    const paidCents = Math.round(paidAmountArs * 100)
+    const expectedDepositCents = Number(booking.staff_deposit_amount_cents || booking.deposit_cents || 0)
+    const nowIso = mpPayment.date_approved || new Date().toISOString()
+
+    if (expectedDepositCents > 0 && paidCents < expectedDepositCents) {
+      await supabase
+        .from('bookings')
+        .update({
+          status: 'payment_review',
+          mp_payment_id: cleanPaymentId,
+          staff_notes: `${booking.staff_notes || ''} | [ALERTA FRAUDE RETORNO: Pago insuficiente $${paidAmountArs} vs seña requerida $${expectedDepositCents / 100}]`.trim(),
+          updated_at: nowIso,
+        })
+        .eq('id', booking.id)
+
+      return {
+        success: false,
+        confirmed: false,
+        status: 'payment_review',
+        error: 'El monto abonado no cubre el total de la seña requerida.',
+      }
+    }
+
+    const mpNote = `[MP-ID:${cleanPaymentId} - Estado:APPROVED - Monto:$${paidAmountArs} - SyncReturn]`
+    const updatedNotes = booking.staff_notes ? `${booking.staff_notes} | ${mpNote}` : mpNote
+
+    const { error: upErr } = await supabase
+      .from('bookings')
+      .update({
+        status: 'confirmed',
+        deposit_cents: paidCents,
+        staff_deposit_amount_cents: paidCents,
+        paid_at: nowIso,
+        payment_method: 'mercadopago',
+        mp_payment_id: cleanPaymentId,
+        staff_notes: updatedNotes,
+        updated_at: nowIso,
+      })
+      .eq('id', booking.id)
+
+    if (upErr) {
+      return { success: false, confirmed: false, error: upErr.message }
+    }
+
+    try {
+      await supabase.from('booking_payments').upsert(
+        {
+          tenant_id: booking.tenant_id,
+          booking_id: booking.id,
+          amount_ars: paidAmountArs,
+          amount_cents: paidCents,
+          payment_method: 'mercadopago',
+          payment_type: 'DEPOSIT',
+          payment_date: getArgentinaTodayIso(),
+          registered_at: nowIso,
+          mp_payment_id: cleanPaymentId,
+          mp_status: 'approved',
+          notes: 'Seña confirmada sincrónicamente al retornar de Mercado Pago',
+        },
+        { onConflict: 'mp_payment_id' }
+      )
+
+      await supabase.from('processed_payments').upsert(
+        {
+          payment_id: cleanPaymentId,
+          source: 'booking_deposit_sync_return',
+          tenant_id: booking.tenant_id,
+          amount_cents: paidCents,
+          processed_at: nowIso,
+        },
+        { onConflict: 'payment_id' }
+      )
+    } catch (payInsertErr) {
+      console.warn('[verifyBookingMercadoPagoReturn] Notice upserting booking_payments:', payInsertErr)
+    }
+
+    if (booking.redis_lock_key) {
+      await releaseBookingLock(booking.redis_lock_key, booking.id)
+    }
+
+    void invalidateCalendarBookingsCache(booking.tenant_id)
+    void invalidateDailyCashReportCache(booking.tenant_id)
+    recordClubNotification({
+      tenantId: booking.tenant_id,
+      type: 'PAYMENT_RECEIVED',
+      category: 'PAYMENTS',
+      title: 'Seña Acreditada vía Mercado Pago',
+      message: `${booking.customer_name || 'Jugador'} abonó $${paidAmountArs.toLocaleString('es-AR')} por Mercado Pago.`,
+      metadata: {
+        booking_id: booking.id,
+        payment_id: cleanPaymentId,
+        amount_ars: paidAmountArs,
+      },
+    }).catch(() => {})
+
+    try {
+      revalidatePath('/dashboard')
+      revalidatePath('/dashboard/caja')
+    } catch {}
+
+    return { success: true, confirmed: true, status: 'confirmed' }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Error verificando pago en Mercado Pago'
+    return { success: false, confirmed: false, error: msg }
+  }
+}

@@ -117,6 +117,7 @@ export async function createInvoicePreference(invoiceId: string): Promise<Create
           pending: `${appUrl}/dashboard/billing?payment=pending&invoice=${invoice.id}`
         },
         auto_return: 'approved',
+        notification_url: `${appUrl}/api/webhooks/billing/mercadopago`,
         statement_descriptor: 'CANCHARCLUB'
       },
       requestOptions: {

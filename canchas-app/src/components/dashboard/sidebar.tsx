@@ -490,10 +490,7 @@ export function Sidebar({
             onClick={() => {
               onClose?.()
               if (pathname !== '/dashboard') {
-                router.push('/dashboard')
-                setTimeout(() => {
-                  window.dispatchEvent(new CustomEvent('open-quick-booking-modal'))
-                }, 260)
+                router.push('/dashboard?new_booking=1')
               } else {
                 window.dispatchEvent(new CustomEvent('open-quick-booking-modal'))
               }

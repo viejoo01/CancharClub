@@ -5,9 +5,12 @@
 
 import { sendEmail } from '@/lib/notifications/email.service'
 import { sendWhatsAppMessage } from '@/lib/whatsapp'
+import { createServiceClient } from '@/lib/supabase/server'
 
 export type SuperadminEventType = 
   | 'NEW_CLUB_REGISTRATION'
+  | 'CLUB_LOGIN'
+  | 'ACCESS_DENIED'
   | 'CARD_MANDATE_LINKED'
   | 'REVOCATION_REQUESTED'
   | 'REVOCATION_UNDONE'
@@ -20,9 +23,15 @@ export interface SuperadminAlertPayload {
   title: string
   clubName: string
   clubSlug?: string
+  tenantId?: string | null
+  actorUserId?: string | null
+  actorEmail?: string | null
+  ipAddress?: string | null
   details?: Record<string, string | number | boolean | null | undefined>
   priority?: 'NORMAL' | 'HIGH' | 'URGENT'
 }
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /**
  * Envía una notificación instantánea a los canales de telemetría del Superadmin
@@ -53,6 +62,35 @@ export async function sendSuperadminAlert(payload: SuperadminAlertPayload): Prom
     const priorityIcon = payload.priority === 'URGENT' ? '🚨' : payload.priority === 'HIGH' ? '⚠️' : '🔔'
     const superadminEmail = process.env.SUPERADMIN_NOTIFICATION_EMAIL || process.env.SUPERADMIN_EMAIL || 'cancharclub@gmail.com'
     const superadminPhone = process.env.SUPERADMIN_PHONE || '543816839320'
+
+    // 0. Persistencia duradera en PostgreSQL (public.audit_log) para la carpeta "Alertas / Notificaciones"
+    try {
+      const serviceClient = await createServiceClient()
+      const validTenantId = payload.tenantId && UUID_REGEX.test(payload.tenantId) ? payload.tenantId : null
+      const validActorId = payload.actorUserId && UUID_REGEX.test(payload.actorUserId) ? payload.actorUserId : null
+
+      await serviceClient.from('audit_log').insert({
+        tenant_id: validTenantId,
+        user_id: validActorId,
+        action: 'SUPERADMIN_ALERT',
+        table_name: 'superadmin_alerts',
+        record_id: crypto.randomUUID(),
+        new_data: {
+          event: payload.event,
+          title: payload.title,
+          clubName: payload.clubName,
+          clubSlug: payload.clubSlug || null,
+          tenantId: validTenantId,
+          actorEmail: payload.actorEmail || null,
+          ipAddress: payload.ipAddress || null,
+          priority: payload.priority || 'NORMAL',
+          details: payload.details || {},
+          createdAt: new Date().toISOString(),
+        },
+      })
+    } catch (persistErr) {
+      console.warn('[SUPERADMIN TELEMETRY] Alert DB persistence notice:', persistErr)
+    }
 
     // 1. Envío por Email Transaccional (Resend)
     try {

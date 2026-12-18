@@ -1100,6 +1100,28 @@ export function CalendarGrid({
 
     window.addEventListener('open-quick-booking-modal', handleOpenQuick)
     window.addEventListener('canchar-search-bookings', handleSearch)
+
+    if (typeof window !== 'undefined' && window.location.search) {
+      const sp = new URLSearchParams(window.location.search)
+      const shouldOpenNew = sp.get('new_booking') === '1'
+      const initialQ = sp.get('q')
+      if (shouldOpenNew || initialQ) {
+        queueMicrotask(() => {
+          if (shouldOpenNew) {
+            setIsQuickBookOpen(true)
+            sp.delete('new_booking')
+          }
+          if (initialQ) {
+            setSearchFilter(initialQ.trim().toLowerCase())
+            sp.delete('q')
+          }
+          const qs = sp.toString()
+          const nextUrl = qs ? `${window.location.pathname}?${qs}` : window.location.pathname
+          window.history.replaceState({}, '', nextUrl)
+        })
+      }
+    }
+
     return () => {
       window.removeEventListener('open-quick-booking-modal', handleOpenQuick)
       window.removeEventListener('canchar-search-bookings', handleSearch)

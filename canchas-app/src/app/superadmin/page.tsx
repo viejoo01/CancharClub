@@ -42,7 +42,8 @@ import {
   ChevronUp,
   Activity,
   FileText,
-  CheckCircle
+  CheckCircle,
+  FolderOpen
 } from 'lucide-react'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -81,10 +82,13 @@ import {
   recordManualPaymentBySuperadmin,
   waiveTenantDunningSurchargeBySuperadmin,
   getTenantDiagnosticDetails,
+  getSuperadminAlertsAction,
+  toggleUserStatusBySuperadmin,
   type TenantDiagnosticData,
   type SuperadminUserItem, 
   type SuperadminTenantItem 
 } from '@/actions/superadmin.actions'
+import { SuperadminAlertsFolder } from '@/components/superadmin/superadmin-alerts-folder'
 import { undoSubscriptionRevocationAction } from '@/actions/saas-billing.actions'
 import { exportToCsv } from '@/lib/export'
 import { toast } from 'sonner'
@@ -105,7 +109,8 @@ export interface ClubUser {
 
 export default function SuperadminPage() {
   const router = useRouter()
-  const [activeTab, setActiveTab] = useState<'BILLING' | 'TENANTS' | 'USERS'>('USERS')
+  const [activeTab, setActiveTab] = useState<'BILLING' | 'TENANTS' | 'USERS' | 'ALERTS'>('USERS')
+  const [unreadAlertsCount, setUnreadAlertsCount] = useState(0)
 
   // Listado de clubes con sus parámetros para la fórmula proporcional y plan asignado
   const [tenants, setTenants] = useState<SuperadminTenantItem[]>([])
@@ -221,10 +226,15 @@ export default function SuperadminPage() {
           tenantName: u.tenant_name || 'Sin club',
           tenantSlug: u.tenant_slug || '',
           password: u.password || '',
-          status: 'ACTIVE' as const,
+          status: (u.is_banned ? 'INACTIVE' : 'ACTIVE') as 'ACTIVE' | 'INACTIVE',
           createdAt: u.created_at?.split('T')[0] || '',
         }))
         setClubUsers(mapped)
+      }
+
+      const alertsRes = await getSuperadminAlertsAction({ limit: 150 })
+      if (alertsRes.success) {
+        setUnreadAlertsCount(alertsRes.unreadCount)
       }
       if (showToast) {
         toast.success('Datos actualizados en tiempo real desde la base de datos')
@@ -262,10 +272,15 @@ export default function SuperadminPage() {
             tenantName: u.tenant_name || 'Sin club',
             tenantSlug: u.tenant_slug || '',
             password: u.password || '',
-            status: 'ACTIVE' as const,
+            status: (u.is_banned ? 'INACTIVE' : 'ACTIVE') as 'ACTIVE' | 'INACTIVE',
             createdAt: u.created_at?.split('T')[0] || '',
           }))
           setClubUsers(mapped)
+        }
+
+        const alertsRes = await getSuperadminAlertsAction({ limit: 150 })
+        if (isMounted && alertsRes.success) {
+          setUnreadAlertsCount(alertsRes.unreadCount)
         }
       } catch (err) {
         console.error('Error initial load superadmin:', err)
@@ -1023,11 +1038,19 @@ Por cualquier duda sobre la plataforma, podés escribirnos por este medio. ¡A r
     router.refresh()
   }
 
-  const handleToggleUserStatus = (userId: string) => {
+  const handleToggleUserStatus = async (userId: string) => {
+    const current = clubUsers.find(u => u.id === userId)
+    if (!current) return
+    const nextActive = current.status !== 'ACTIVE'
+    const res = await toggleUserStatusBySuperadmin(userId, nextActive)
+    if (!res.success) {
+      toast.error(res.error || 'No se pudo actualizar el estado del usuario en Auth.')
+      return
+    }
     setClubUsers(prev => prev.map(u => {
       if (u.id === userId) {
-        const nextStatus = u.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE'
-        toast.info(`Usuario ${u.name} ahora está ${nextStatus === 'ACTIVE' ? 'Activo' : 'Inactivo'}`)
+        const nextStatus = nextActive ? 'ACTIVE' : 'INACTIVE'
+        toast.info(`Usuario ${u.name} ahora está ${nextActive ? 'Activo' : 'Suspendido en Auth'}`)
         return { ...u, status: nextStatus }
       }
       return u
@@ -1618,6 +1641,29 @@ Por cualquier duda sobre la plataforma, podés escribirnos por este medio. ¡A r
               {pendingCount > 0 ? `${pendingCount} pendientes` : 'Al día'}
             </Badge>
           </button>
+
+          <button
+            onClick={() => setActiveTab('ALERTS')}
+            className={cn(
+              "flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0",
+              activeTab === 'ALERTS'
+                ? "bg-linear-to-r from-indigo-600 to-indigo-700 text-white shadow-md shadow-indigo-600/30 ring-1 ring-white/10"
+                : "text-slate-400 hover:text-white hover:bg-slate-900/60"
+            )}
+          >
+            <FolderOpen className="w-4 h-4" />
+            <span>Alertas / Notificaciones</span>
+            {unreadAlertsCount > 0 && (
+              <Badge className={cn(
+                "text-[10px] px-1.5 py-0 border",
+                activeTab === 'ALERTS'
+                  ? "bg-amber-500/30 text-amber-200 border-amber-400/40"
+                  : "bg-amber-500/20 text-amber-300 border-amber-500/40"
+              )}>
+                {unreadAlertsCount} nuevas
+              </Badge>
+            )}
+          </button>
         </div>
 
         {/* Métricas contextuales a la derecha del tab bar */}
@@ -1637,8 +1683,18 @@ Por cualquier duda sobre la plataforma, podés escribirnos por este medio. ¡A r
               Total MRR: {formatARS(totalMRR)}
             </div>
           )}
+          {activeTab === 'ALERTS' && (
+            <div className="text-xs font-mono text-amber-400 bg-amber-500/10 border border-amber-500/20 px-3 py-1.5 rounded-xl font-bold">
+              Sin Leer: {unreadAlertsCount}
+            </div>
+          )}
         </div>
       </div>
+
+      {/* Pestaña: CARPETA ALERTAS / NOTIFICACIONES */}
+      {activeTab === 'ALERTS' && (
+        <SuperadminAlertsFolder onUnreadCountChange={setUnreadAlertsCount} />
+      )}
 
       {/* Pestaña: FACTURACIÓN Y COBROS SAAS */}
       {activeTab === 'BILLING' && (

@@ -61,34 +61,7 @@ export function PwaInstallBanner() {
   useEffect(() => {
     if (typeof window === 'undefined') return
 
-    if (isStandaloneApp) {
-      return
-    }
-
-    // 1. Chequeo de enfriamiento de descarte (7 días)
-    const checkCooldown = () => {
-      const dismissedUntil = localStorage.getItem('canchar_pwa_dismissed_until')
-      if (dismissedUntil) {
-        const until = parseInt(dismissedUntil, 10)
-        if (Date.now() < until) {
-          return false
-        }
-      }
-      return true
-    }
-
-    // 2. Capturar evento de instalación de navegadores Chromium (Android, Chrome, Edge)
-    const installHandler = (e: Event) => {
-      e.preventDefault()
-      setDeferredPrompt(e as BeforeInstallPromptEvent)
-      if (checkCooldown()) {
-        setIsVisible(true)
-      }
-    }
-
-    window.addEventListener('beforeinstallprompt', installHandler)
-
-    // 3. Escuchar evento global para invocar la instalación desde cualquier botón de la UI
+    // 1. Escuchar evento global para invocar la instalación desde cualquier botón de la UI (incluyendo modo standalone)
     const triggerHandler = () => {
       if (isStandaloneApp) {
         toast.success('¡CancharClub ya está instalado en tu dispositivo!')
@@ -101,9 +74,38 @@ export function PwaInstallBanner() {
 
     window.addEventListener('open-pwa-install-dialog', triggerHandler)
 
+    if (isStandaloneApp) {
+      return () => {
+        window.removeEventListener('open-pwa-install-dialog', triggerHandler)
+      }
+    }
+
+    // 2. Chequeo de enfriamiento de descarte (7 días)
+    const checkCooldown = () => {
+      const dismissedUntil = localStorage.getItem('canchar_pwa_dismissed_until')
+      if (dismissedUntil) {
+        const until = parseInt(dismissedUntil, 10)
+        if (Date.now() < until) {
+          return false
+        }
+      }
+      return true
+    }
+
+    // 3. Capturar evento de instalación de navegadores Chromium (Android, Chrome, Edge)
+    const installHandler = (e: Event) => {
+      e.preventDefault()
+      setDeferredPrompt(e as BeforeInstallPromptEvent)
+      if (checkCooldown()) {
+        setIsVisible(true)
+      }
+    }
+
+    window.addEventListener('beforeinstallprompt', installHandler)
+
     // En iOS Safari, si no está instalada y no se descartó en los últimos 7 días, sugerir instalación suavemente tras 4 segundos
     let iosTimer: NodeJS.Timeout | null = null
-    if (isIosDevice && !isStandaloneApp && checkCooldown()) {
+    if (isIosDevice && checkCooldown()) {
       iosTimer = setTimeout(() => {
         setIsVisible(true)
       }, 4000)
@@ -114,7 +116,7 @@ export function PwaInstallBanner() {
       window.removeEventListener('open-pwa-install-dialog', triggerHandler)
       if (iosTimer) clearTimeout(iosTimer)
     }
-  }, [deferredPrompt, isStandaloneApp, isIosDevice])
+  }, [isStandaloneApp, isIosDevice])
 
   // Descartar temporalmente por 7 días
   const handleDismiss = () => {

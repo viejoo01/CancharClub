@@ -21,8 +21,9 @@ const PUBLIC_PATHS = [
   '/api/health',        // Health check & keep-alive monitor (Supabase wake-up)
   '/api/cron',          // Tareas programadas de mantenimiento y keep-alive
   '/billing',           // Pantallas de suspensión y cobranzas
-  '/onboarding',        // Carga obligatoria de tarjeta para activar club
 ]
+
+const ALLOWED_DASHBOARD_ROLES = new Set(['TENANT_ADMIN', 'TENANT_STAFF', 'SUPERADMIN'])
 
 // Sliding window en memoria local para protección perimetral en Edge/Node isolates.
 const rateLimitMap = new Map<string, { count: number; resetTime: number }>()
@@ -228,8 +229,8 @@ export async function proxy(request: NextRequest) {
     tenants?: { subscription_status?: string; is_active?: boolean; description?: string }
   } | null = null
 
-  // ─── 3. PROTECCIÓN DE RUTAS PRIVADAS (DASHBOARD) ──────────────────────────
-  if (pathname.startsWith('/dashboard')) {
+  // ─── 3. PROTECCIÓN DE RUTAS PRIVADAS (DASHBOARD Y ONBOARDING) ────────────
+  if (pathname.startsWith('/dashboard') || pathname.startsWith('/onboarding')) {
     const rawSaSession = request.cookies.get('sa_session')?.value
     const isSuperadmin = await isValidSuperadminSession(rawSaSession)
 
@@ -243,60 +244,92 @@ export async function proxy(request: NextRequest) {
     if (!isSuperadmin && user) {
       const { data: profile } = (await supabase
         .from('profiles')
-        .select('role, tenant_id, tenants(subscription_status, is_active, description, trial_ends_at, created_at)')
+        .select('role, tenant_id, tenants(subscription_status, is_active, description, created_at)')
         .eq('id', user.id)
         .maybeSingle()) as {
           data: {
             role?: string
             tenant_id?: string
-            tenants?: { subscription_status?: string; is_active?: boolean; description?: string; trial_ends_at?: string; created_at?: string }
+            tenants?:
+              | { subscription_status?: string; is_active?: boolean; description?: string; created_at?: string }
+              | Array<{ subscription_status?: string; is_active?: boolean; description?: string; created_at?: string }>
           } | null
         }
 
+      const normalizedTenant = Array.isArray(profile?.tenants) ? profile?.tenants[0] : profile?.tenants
       profileData = profile
+        ? {
+            role: profile.role,
+            tenant_id: profile.tenant_id,
+            tenants: normalizedTenant,
+          }
+        : null
 
-      if (profileData?.role === 'CUSTOMER') {
-        return NextResponse.redirect(new URL('/mis-reservas', request.url))
+      // Lista blanca estricta de roles permitidos para acceder al panel o alta de tarjeta
+      if (!profileData?.role || !ALLOWED_DASHBOARD_ROLES.has(profileData.role)) {
+        if (profileData?.role === 'CUSTOMER') {
+          return NextResponse.redirect(new URL('/mis-reservas', request.url))
+        }
+        return NextResponse.redirect(new URL('/auth/login?error=unauthorized', request.url))
       }
 
-      const isFromMpReturn = request.nextUrl.searchParams.get('subscription_active') === 'true' ||
-                             request.nextUrl.searchParams.get('auto_debit_registered') === 'true' ||
-                             request.nextUrl.searchParams.get('mp_card_connected') === 'true' ||
-                             request.nextUrl.searchParams.has('preapproval_id') ||
-                             request.nextUrl.searchParams.has('payment_id') ||
-                             request.nextUrl.searchParams.has('collection_id')
+      if (profileData.role !== 'SUPERADMIN' && (!profileData.tenant_id || !normalizedTenant)) {
+        return NextResponse.redirect(new URL('/auth/login?error=no_club', request.url))
+      }
 
-      const isPlanOrOnboardingReturn =
-        isFromMpReturn &&
-        (pathname.startsWith('/dashboard/plan') || pathname.startsWith('/onboarding/tarjeta'))
+      // En /dashboard, bloquear clubes inactivos según su estado real en BD
+      if (pathname.startsWith('/dashboard') && profileData.role !== 'SUPERADMIN' && normalizedTenant?.is_active === false) {
+        if (normalizedTenant.subscription_status === 'PAYMENT_PENDING') {
+          return NextResponse.redirect(new URL('/onboarding/tarjeta', request.url))
+        }
+        if (!pathname.startsWith('/dashboard/plan') && !pathname.startsWith('/billing/suspended')) {
+          return NextResponse.redirect(new URL('/billing/suspended', request.url))
+        }
+      }
 
-      const isPendingActivation = request.cookies.get('new_club_pending_activation')?.value === 'true'
-      const cookieHasCard = !isProdEnv && request.cookies.get('demo_has_card')?.value === 'true'
-      const cookieCardLast4 = !isProdEnv ? request.cookies.get('demo_card_last4')?.value : undefined
+      if (pathname.startsWith('/dashboard')) {
+        const isFromMpReturn = request.nextUrl.searchParams.get('subscription_active') === 'true' ||
+                               request.nextUrl.searchParams.get('auto_debit_registered') === 'true' ||
+                               request.nextUrl.searchParams.get('mp_card_connected') === 'true' ||
+                               request.nextUrl.searchParams.has('preapproval_id') ||
+                               request.nextUrl.searchParams.has('payment_id') ||
+                               request.nextUrl.searchParams.has('collection_id')
 
-      const requiresCardCheck = isProdEnv || isPendingActivation || (!cookieHasCard || !cookieCardLast4)
+        const isPlanOrOnboardingReturn =
+          isFromMpReturn &&
+          (pathname.startsWith('/dashboard/plan') || pathname.startsWith('/onboarding/tarjeta'))
 
-      if (!isPlanOrOnboardingReturn && requiresCardCheck && profileData && (profileData.role === 'TENANT_ADMIN' || profileData.role === 'ADMIN')) {
-        const isExemptPath = pathname.startsWith('/dashboard/plan') || pathname.startsWith('/dashboard/soporte')
-        if (!isExemptPath) {
-          const rawTenants = profileData.tenants
-          const tenantData = Array.isArray(rawTenants) ? rawTenants[0] : rawTenants
-          let metaCardLinked = false
-          if (tenantData?.description) {
-            try {
-              const meta = JSON.parse(tenantData.description)
-              metaCardLinked = Boolean(meta.card_linked)
-            } catch {}
-          }
+        const isPendingActivation = !isProdEnv && request.cookies.get('new_club_pending_activation')?.value === 'true'
+        const cookieHasCard = !isProdEnv && request.cookies.get('demo_has_card')?.value === 'true'
+        const cookieCardLast4 = !isProdEnv ? request.cookies.get('demo_card_last4')?.value : undefined
 
-          let isTrialActive = false
-          const trialEndsAt = tenantData?.trial_ends_at || (tenantData?.created_at ? new Date(new Date(tenantData.created_at).getTime() + 15 * 86400000).toISOString() : null)
-          if (trialEndsAt && new Date(trialEndsAt) > new Date()) {
-            isTrialActive = true
-          }
+        const requiresCardCheck = isProdEnv || isPendingActivation || (!cookieHasCard || !cookieCardLast4)
 
-          if (!metaCardLinked && !isTrialActive) {
-            return NextResponse.redirect(new URL('/onboarding/tarjeta', request.url))
+        if (!isPlanOrOnboardingReturn && requiresCardCheck && profileData && (profileData.role === 'TENANT_ADMIN' || profileData.role === 'ADMIN')) {
+          const isExemptPath = pathname.startsWith('/dashboard/plan') || pathname.startsWith('/dashboard/soporte')
+          if (!isExemptPath) {
+            const tenantData = normalizedTenant
+            let metaCardLinked = false
+            let metaTrialEndsAt: string | null = null
+            if (tenantData?.description) {
+              try {
+                const meta = JSON.parse(tenantData.description)
+                metaCardLinked = Boolean(meta.card_linked)
+                if (typeof meta.trial_ends_at === 'string') {
+                  metaTrialEndsAt = meta.trial_ends_at
+                }
+              } catch {}
+            }
+
+            let isTrialActive = false
+            const trialEndsAt = metaTrialEndsAt || (tenantData?.created_at ? new Date(new Date(tenantData.created_at).getTime() + 15 * 86400000).toISOString() : null)
+            if (trialEndsAt && new Date(trialEndsAt) > new Date()) {
+              isTrialActive = true
+            }
+
+            if (!metaCardLinked && !isTrialActive) {
+              return NextResponse.redirect(new URL('/onboarding/tarjeta', request.url))
+            }
           }
         }
       }

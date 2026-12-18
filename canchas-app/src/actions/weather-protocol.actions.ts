@@ -4,7 +4,7 @@
 // SERVER ACTIONS — Protocolo Climático, Reagenda Inteligente y Mensajería WhatsApp
 // ==============================================================================
 
-import { createClient, createServiceClient } from '@/lib/supabase/server'
+import { createServiceClient } from '@/lib/supabase/server'
 import { revalidatePath } from 'next/cache'
 import { formatTime, getArgentinaTodayIso } from '@/lib/utils'
 import { notifyRainCancellation, buildWaMeLink, buildRainRescheduleWhatsAppMessage } from '@/lib/whatsapp'
@@ -622,6 +622,7 @@ export async function confirmRainReschedule(params: {
     // 6. Reflejar en memoria volátil para sincronización instantánea
     addVenueBooking({
       id: newBooking.id,
+      tenant_id: effectiveTenantId,
       court_id: params.newCourtId,
       customer_name: params.customerName?.trim() || 'Jugador',
       customer_phone: params.customerPhone?.trim() || null,
@@ -654,7 +655,13 @@ export async function getCustomerCredits(
   customerPhone: string
 ): Promise<CustomerCredit[]> {
   try {
-    const supabase = await createClient()
+    if (!tenantId) return []
+    const authCheck = await assertTenantMember(tenantId)
+    if (!authCheck.authorized) {
+      return []
+    }
+
+    const supabase = await createServiceClient()
     const { data, error } = await supabase
       .from('customer_credits')
       .select('*')

@@ -26,7 +26,7 @@ import { getClubBySlug, getClubBankDetails, type ClubData } from '@/config/clubs
 import { getClubPublicData } from '@/actions/club.actions'
 import { 
   createCourtOrder, 
-  getCantinaProducts, 
+  getPublicCantinaMenu, 
   type CantinaPaymentMethod, 
 } from '@/actions/cantina.actions'
 import type { CantinaProduct } from '@/config/cantina-data'
@@ -77,10 +77,10 @@ export default function CourtOrderPage({
           setLiveClub(data)
           setClubTenantId(data.id)
           setClubNotFound(false)
-          getCantinaProducts(data.id)
+          getPublicCantinaMenu(data.id)
             .then((items) => {
               if (isMounted && items) {
-                setProducts(items.filter((p) => p.is_active !== false))
+                setProducts(items.filter((p) => p.is_active !== false) as CantinaProduct[])
               }
             })
             .catch((err) => {

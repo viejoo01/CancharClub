@@ -16,6 +16,7 @@ export type NotificationType =
   | 'AUTODEBIT_ALERT'         // Alerta de cobro mensual o débito automático
   | 'CANTINA_ORDER'           // Pedido de cantina por QR
   | 'STOCK_ALERT'             // Alerta de stock crítico o bajo en cantina
+  | 'CLUB_LOGIN'              // Inicio de sesión registrado en el panel administrativo
   | 'SYSTEM_ALERT'            // Alerta general del sistema
 
 export interface NotificationMetadata {

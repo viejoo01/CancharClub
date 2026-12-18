@@ -10,6 +10,8 @@ import { validatePasswordStrength, assertTenantAdmin, assertTenantMember } from 
 
 export type StaffRole = 'TENANT_ADMIN' | 'TENANT_STAFF'
 
+const ALLOWED_STAFF_ROLES = new Set<StaffRole>(['TENANT_ADMIN', 'TENANT_STAFF'])
+
 export interface StaffMember {
   id: string
   full_name: string
@@ -119,6 +121,10 @@ export async function inviteStaffMember(params: {
   try {
     if (!params.tenantId || !params.fullName.trim() || !params.email.trim()) {
       return { success: false, error: 'Por favor completá todos los campos requeridos.' }
+    }
+
+    if (!ALLOWED_STAFF_ROLES.has(params.role)) {
+      return { success: false, error: 'Rol inválido. Solo se permiten roles de administrador o encargado.' }
     }
 
     if (params.password && params.password.trim().length < 8) {
@@ -262,18 +268,23 @@ export async function updateStaffRole(
       return { success: false, error: 'tenant_id requerido para cambiar el rol.' }
     }
 
+    if (!ALLOWED_STAFF_ROLES.has(newRole)) {
+      return { success: false, error: 'Rol inválido. Solo se permiten roles de administrador o encargado.' }
+    }
+
     const authCheck = await assertTenantAdmin(tenantId)
     if (!authCheck.authorized) {
       return { success: false, error: authCheck.error || 'Acceso no autorizado: requiere rol de Administrador.' }
     }
 
     const supabase = await createServiceClient()
-    // Scope estricto al tenant del caller — evita IDOR
+    // Scope estricto al tenant del caller y protegido contra escalación desde/hacia SUPERADMIN
     const { error } = await supabase
       .from('profiles')
       .update({ role: newRole })
       .eq('id', profileId)
       .eq('tenant_id', tenantId)
+      .neq('role', 'SUPERADMIN')
 
     if (error) {
       console.error('[updateStaffRole] Error al actualizar rol:', error.message)

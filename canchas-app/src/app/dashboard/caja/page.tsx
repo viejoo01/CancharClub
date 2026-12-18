@@ -420,7 +420,7 @@ export default function CajaPage() {
               <span className="text-amber-400/80 text-[11px] ml-2 hidden sm:inline">(Se sumará a caja física cuando el cliente abone su deuda)</span>
             </div>
           </div>
-          <Link href="/dashboard/cuentas" className="text-xs font-semibold text-amber-400 hover:text-amber-200 underline shrink-0">
+          <Link href="/dashboard/cantina" className="text-xs font-semibold text-amber-400 hover:text-amber-200 underline shrink-0">
             Ver Cuentas &rarr;
           </Link>
         </div>

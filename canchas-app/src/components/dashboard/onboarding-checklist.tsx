@@ -277,7 +277,7 @@ export function OnboardingChecklist({
           <p className="text-[11px] text-slate-600 dark:text-slate-400 mb-3 leading-relaxed">
             Horario estándar activo: 08:00 a 00:00 hs de lunes a domingo.
           </p>
-          <Link href="/dashboard/horarios">
+          <Link href="/dashboard/canchas">
             <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700 dark:text-emerald-400 hover:underline">
               <span>Ajustar horarios</span>
               <ChevronRight className="w-3.5 h-3.5" />

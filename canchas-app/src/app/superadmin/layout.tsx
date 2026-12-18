@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { useRouter } from 'next/navigation'
+import { usePathname, useRouter } from 'next/navigation'
 import { ShieldCheck, LayoutDashboard, LogOut } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { clearClientSensitiveStorage } from '@/lib/storage-cleanup'
@@ -13,7 +13,16 @@ export default function SuperadminLayout({
 }: {
   children: React.ReactNode
 }) {
+  const pathname = usePathname()
   const router = useRouter()
+
+  if (pathname === '/superadmin/login') {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100">
+        {children}
+      </div>
+    )
+  }
 
   async function handleLogout() {
     clearClientSensitiveStorage()

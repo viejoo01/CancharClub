@@ -143,9 +143,19 @@ export function RegisterClubModal({
         toast.success('¡Club registrado exitosamente!')
         router.push('/onboarding/tarjeta')
       }
-    } catch {
-      // Redirección de Next.js
-      router.push('/onboarding/tarjeta')
+    } catch (err: unknown) {
+      const isNextRedirect =
+        typeof err === 'object' &&
+        err !== null &&
+        'digest' in err &&
+        String((err as { digest?: unknown }).digest).startsWith('NEXT_REDIRECT')
+      if (isNextRedirect) {
+        toast.success('¡Club registrado exitosamente!')
+        router.push('/onboarding/tarjeta')
+        return
+      }
+      setErrorMessage('Error de conexión al registrar el club. Intentá nuevamente.')
+      setIsLoading(false)
     }
   }
 

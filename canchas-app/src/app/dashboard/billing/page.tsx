@@ -25,28 +25,34 @@ export default async function BillingDashboardPage({ searchParams }: BillingPage
 
   const serviceClient = await createServiceClient()
 
-  // Buscar tenant
-  let { data: tenant } = await serviceClient
-    .from('tenants')
-    .select('id, name, email, subscription_status, is_active, created_at')
-    .eq('email', user.email)
+  // Buscar perfil y tenant estrictamente vinculados al usuario autenticado (sin fallback por email)
+  const { data: profile } = await serviceClient
+    .from('profiles')
+    .select('role, tenant_id')
+    .eq('id', user.id)
     .maybeSingle()
 
-  if (!tenant) {
-    const { data: profile } = await serviceClient
-      .from('profiles')
-      .select('tenant_id')
-      .eq('id', user.id)
-      .maybeSingle()
+  const ALLOWED_BILLING_ROLES = new Set(['TENANT_ADMIN', 'SUPERADMIN'])
+  if (!profile?.role || !ALLOWED_BILLING_ROLES.has(profile.role)) {
+    redirect('/dashboard')
+  }
 
-    if (profile?.tenant_id) {
-      const { data: t } = await serviceClient
-        .from('tenants')
-        .select('id, name, email, subscription_status, is_active, created_at')
-        .eq('id', profile.tenant_id)
-        .maybeSingle()
-      tenant = t
-    }
+  let tenant: {
+    id: string
+    name: string
+    email: string | null
+    subscription_status: string | null
+    is_active: boolean | null
+    created_at: string
+  } | null = null
+
+  if (profile.tenant_id) {
+    const { data: t } = await serviceClient
+      .from('tenants')
+      .select('id, name, email, subscription_status, is_active, created_at')
+      .eq('id', profile.tenant_id)
+      .maybeSingle()
+    tenant = t
   }
 
   if (!tenant) {

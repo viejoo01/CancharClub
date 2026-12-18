@@ -5,6 +5,7 @@ import { revalidatePath } from 'next/cache'
 import { getArgentinaTodayIso } from '@/lib/utils'
 import { getPhoneSearchVariants } from '@/lib/wallet.server'
 import { assertTenantAdmin, assertTenantMember } from '@/lib/auth-security'
+import { checkRateLimit, getClientIpFromHeaders } from '@/lib/rate-limiter'
 import {
   type PromoCoupon,
   type CouponValidationResult,
@@ -44,8 +45,20 @@ export async function getPlayerWalletBalance(rawPhone: string, tenantId?: string
   }
 
   try {
-    const supabase = await createServiceClient()
+    const clientIp = await getClientIpFromHeaders()
     const cleanTenantId = tenantId.trim()
+    const rl = await checkRateLimit(`wallet:${clientIp}:${cleanTenantId}`, 20, 60)
+    if (!rl.success) {
+      return {
+        phone: cleanPhone,
+        balanceArs: 0,
+        lastUpdated: getArgentinaTodayIso(),
+        history: []
+      }
+    }
+
+    const memberCheck = await assertTenantMember(cleanTenantId)
+    const supabase = await createServiceClient()
     const { data: credits, error } = await supabase
       .from('customer_credits')
       .select('id, amount_ars, status, reason, created_at, used_at, expires_at')
@@ -70,16 +83,18 @@ export async function getPlayerWalletBalance(rawPhone: string, tenantId?: string
     })
     const balanceArs = availableCredits.reduce((sum, c) => sum + (Number(c.amount_ars) || 0), 0)
 
-    const history = credits.map(c => {
-      const isExpired = c.status === 'AVAILABLE' && Boolean(c.expires_at && c.expires_at <= nowIso)
-      return {
-        id: c.id,
-        date: c.created_at ? getArgentinaTodayIso(new Date(c.created_at)) : getArgentinaTodayIso(),
-        concept: isExpired ? `${c.reason || 'Saldo a favor'} (Vencido)` : (c.reason || 'Saldo a favor por cancelación'),
-        amountArs: Number(c.amount_ars) || 0,
-        type: (c.status === 'USED' ? 'DEBIT' : 'CREDIT') as 'CREDIT' | 'DEBIT'
-      }
-    })
+    const history = memberCheck.authorized
+      ? credits.map(c => {
+          const isExpired = c.status === 'AVAILABLE' && Boolean(c.expires_at && c.expires_at <= nowIso)
+          return {
+            id: c.id,
+            date: c.created_at ? getArgentinaTodayIso(new Date(c.created_at)) : getArgentinaTodayIso(),
+            concept: isExpired ? `${c.reason || 'Saldo a favor'} (Vencido)` : (c.reason || 'Saldo a favor por cancelación'),
+            amountArs: Number(c.amount_ars) || 0,
+            type: (c.status === 'USED' ? 'DEBIT' : 'CREDIT') as 'CREDIT' | 'DEBIT'
+          }
+        })
+      : []
 
     return {
       phone: cleanPhone,

@@ -331,7 +331,8 @@ describe('Waitlist Module: Security & Sequential Cascade Audit', () => {
       const fs = await import('fs')
       const path = await import('path')
       const filePath = path.resolve(__dirname, '../src/actions/waitlist.actions.ts')
-      const sourceCode = fs.readFileSync(filePath, 'utf-8')
+      const internalFilePath = path.resolve(__dirname, '../src/lib/waitlist-internal.server.ts')
+      const sourceCode = fs.readFileSync(filePath, 'utf-8') + '\n' + fs.readFileSync(internalFilePath, 'utf-8')
 
       // Verificar que la variable volátil memoryWaitlists fue purgada por completo
       expect(sourceCode).not.toContain('memoryWaitlists')

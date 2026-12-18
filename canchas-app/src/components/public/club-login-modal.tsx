@@ -57,8 +57,17 @@ export function ClubLoginModal({ open, onOpenChange, onOpenRegister }: ClubLogin
         setErrorMessage(res.error || 'Credenciales incorrectas.')
         setIsLoading(false)
       }
-    } catch {
-      // Redirección gestionada por el servidor
+    } catch (err: unknown) {
+      const isNextRedirect =
+        typeof err === 'object' &&
+        err !== null &&
+        'digest' in err &&
+        String((err as { digest?: unknown }).digest).startsWith('NEXT_REDIRECT')
+      if (isNextRedirect) {
+        throw err
+      }
+      setErrorMessage('Error de conexión al iniciar sesión. Intentá nuevamente.')
+      setIsLoading(false)
     }
   }
 

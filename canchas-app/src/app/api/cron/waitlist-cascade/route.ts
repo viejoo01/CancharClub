@@ -7,7 +7,7 @@
 
 import { NextResponse, type NextRequest } from 'next/server'
 import { verifyCronRequest } from '@/lib/cron-auth'
-import { advanceWaitlistCascade } from '@/actions/waitlist.actions'
+import { advanceWaitlistCascade } from '@/lib/waitlist-internal.server'
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0

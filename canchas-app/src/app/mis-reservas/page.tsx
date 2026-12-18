@@ -61,15 +61,21 @@ export default function MisReservasPage() {
   const [bookings, setBookings] = useState<PlayerBookingDetail[] | null>(null)
   const [copiedCode, setCopiedCode] = useState<string | null>(null)
   const [cancellingBooking, setCancellingBooking] = useState<PlayerBookingDetail | null>(null)
+  const [cancelVerification, setCancelVerification] = useState('')
   const [isCancelling, setIsCancelling] = useState(false)
 
   const handleCancelBooking = async () => {
     if (!cancellingBooking) return
+    const verifier = (phoneQuery || emailQuery || cancelVerification).trim()
+    if (!verifier) {
+      toast.error('Ingresá tu celular o email registrado para confirmar la cancelación.')
+      return
+    }
     setIsCancelling(true)
     try {
       const res = await cancelBookingByPlayer(
         cancellingBooking.id,
-        phoneQuery || emailQuery || cancellingBooking.customerPhone || cancellingBooking.customerEmail || ''
+        verifier
       )
       if (res.success) {
         toast.success(res.message || 'Tu reserva fue cancelada con éxito.')
@@ -77,6 +83,7 @@ export default function MisReservasPage() {
           prev ? prev.map(b => b.id === cancellingBooking.id ? { ...b, status: 'CANCELLED' } : b) : null
         )
         setCancellingBooking(null)
+        setCancelVerification('')
       } else {
         toast.error(res.error || 'No se pudo cancelar la reserva.')
       }
@@ -485,6 +492,21 @@ export default function MisReservasPage() {
               El horario quedará liberado automáticamente para que otro jugador o la lista de espera pueda reservar.
             </p>
           </div>
+
+          {!phoneQuery && !emailQuery && (
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
+                Confirmá tu celular o email de la reserva
+              </label>
+              <input
+                type="text"
+                value={cancelVerification}
+                onChange={(e) => setCancelVerification(e.target.value)}
+                placeholder="Ej: 3814112233 o tu@email.com"
+                className="w-full h-10 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+              />
+            </div>
+          )}
 
           <DialogFooter className="gap-2 sm:gap-0 mt-2">
             <Button

@@ -2,6 +2,7 @@
 
 import { useState, useRef, useEffect } from 'react'
 import Link from 'next/link'
+import { usePathname, useRouter } from 'next/navigation'
 import { Plus, CheckCircle2, Menu, KeyRound, LogOut, ChevronDown, Share2, Sparkles, Smartphone, PanelLeftClose, PanelLeftOpen, Loader2, Search, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -42,6 +43,8 @@ export function Header({
   trialDaysRemaining,
   trialDueDate,
 }: HeaderProps) {
+  const pathname = usePathname()
+  const router = useRouter()
   const { isOwner } = useUserRole()
   const [userMenuOpen, setUserMenuOpen] = useState(false)
   const [isLoggingOut, setIsLoggingOut] = useState(false)
@@ -77,6 +80,8 @@ export function Header({
   const handleTriggerQuickBook = () => {
     if (onQuickBookClick) {
       onQuickBookClick()
+    } else if (pathname !== '/dashboard') {
+      router.push('/dashboard?new_booking=1')
     } else {
       window.dispatchEvent(new CustomEvent('open-quick-booking-modal'))
     }
@@ -197,6 +202,12 @@ export function Header({
             type="text"
             value={searchQuery}
             onChange={(e) => handleSearchChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && pathname !== '/dashboard' && searchQuery.trim()) {
+                e.preventDefault()
+                router.push(`/dashboard?q=${encodeURIComponent(searchQuery.trim())}`)
+              }
+            }}
             placeholder="Buscar turno o cliente..."
             className="w-full pl-8 pr-12 py-1.5 text-xs rounded-xl bg-slate-100/80 dark:bg-[#0C1220] border border-slate-200/90 dark:border-white/[0.09] text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-hidden focus:ring-2 focus:ring-emerald-500/25 dark:focus:ring-lime-400/25 focus:border-emerald-500/60 dark:focus:border-lime-400/60 transition-all shadow-2xs"
           />

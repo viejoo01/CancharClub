@@ -29,11 +29,13 @@ import type {
 } from '@/types/database'
 import { MercadoPagoConfig, Preference } from 'mercadopago'
 import {
-  processWaitlistOnCancellation,
   verifyWaitlistClaim,
-  markWaitlistAsClaimed,
   getWaitlistActivePriorities,
 } from './waitlist.actions'
+import {
+  processWaitlistOnCancellation,
+  markWaitlistAsClaimed,
+} from '@/lib/waitlist-internal.server'
 import { sendAutomatedBookingConfirmationInternal } from '@/lib/whatsapp-bot-internal.server'
 import { addVenueBooking, getVenueBookings, cancelVenueBooking } from '@/config/venues-data'
 import { applyWalletCreditInternal, refundWalletCreditForBookingInternal } from '@/lib/wallet.server'
@@ -1804,47 +1806,37 @@ export async function getPlayerReputation(
     }
   }
 
-  // Control de autorización: solo administradores o staff autenticados del club pueden consultar reputación
-  if (tenantId) {
-    const auth = await assertTenantMember(tenantId)
-    if (!auth.authorized) {
-      return {
-        phone,
-        totalBookings: 0,
-        completedBookings: 0,
-        noShowCount: 0,
-        reputationScore: 100,
-        isHighRisk: false,
-      }
+  // Control de autorización estricto: requiere tenantId válido y membresía verificada
+  if (!tenantId || !tenantId.trim()) {
+    return {
+      phone,
+      totalBookings: 0,
+      completedBookings: 0,
+      noShowCount: 0,
+      reputationScore: 100,
+      isHighRisk: false,
     }
-  } else {
-    // Si no se proveyó tenantId explícito, verificar si existe sesión autenticada
-    const supabase = await createServiceClient()
-    const { data: { user } } = await supabase.auth.getUser()
-    if (!user) {
-      return {
-        phone,
-        totalBookings: 0,
-        completedBookings: 0,
-        noShowCount: 0,
-        reputationScore: 100,
-        isHighRisk: false,
-      }
+  }
+
+  const auth = await assertTenantMember(tenantId)
+  if (!auth.authorized) {
+    return {
+      phone,
+      totalBookings: 0,
+      completedBookings: 0,
+      noShowCount: 0,
+      reputationScore: 100,
+      isHighRisk: false,
     }
   }
 
   try {
     const supabase = await createServiceClient()
-    let query = supabase
+    const { data: bookings } = await supabase
       .from('bookings')
       .select('status')
       .eq('customer_phone', phone)
-
-    if (tenantId) {
-      query = query.eq('tenant_id', tenantId)
-    }
-
-    const { data: bookings } = await query
+      .eq('tenant_id', tenantId)
 
     const list = bookings || []
     const totalBookings = list.length
@@ -1901,6 +1893,22 @@ export interface PlayerBookingDetail {
   receiptUrl: string
 }
 
+function maskPublicPhone(raw: unknown): string {
+  const digits = String(raw || '').replace(/\D/g, '')
+  if (!digits) return ''
+  if (digits.length <= 4) return '••••'
+  return `••••${digits.slice(-4)}`
+}
+
+function maskPublicEmail(raw: unknown): string {
+  const clean = String(raw || '').trim()
+  const atIdx = clean.indexOf('@')
+  if (atIdx <= 0) return clean ? '***' : ''
+  const local = clean.slice(0, atIdx)
+  const domain = clean.slice(atIdx)
+  return `${local.slice(0, 1)}***${domain}`
+}
+
 export async function lookupPlayerBookings(query: {
   code?: string
   email?: string
@@ -1921,6 +1929,7 @@ export async function lookupPlayerBookings(query: {
   }
 
   const cleanCode = (query.code || '').trim().toUpperCase().replace(/^#/, '')
+  const strippedCode = cleanCode.replace(/^(PCL|RES|CAN|TEN)-/i, '').trim()
   const normalizedEmail = (query.email || '').trim().toLowerCase()
   const cleanPhone = (query.phone || '').replace(/\D/g, '').trim()
 
@@ -1928,9 +1937,9 @@ export async function lookupPlayerBookings(query: {
     return { success: false, error: 'Por favor ingresá un código de reserva, email o número de celular.' }
   }
 
-  // Prevenir fuerza bruta y raspado de datos con entradas demasiado cortas
-  if (cleanCode && cleanCode.length < 6) {
-    return { success: false, error: 'El código de reserva debe tener al menos 6 caracteres.' }
+  // Prevenir fuerza bruta y raspado de datos tras quitar prefijos de reserva
+  if (cleanCode && (strippedCode.length < 6 || !/^[0-9A-F-]{6,36}$/i.test(strippedCode))) {
+    return { success: false, error: 'El código de reserva debe tener al menos 6 caracteres hexadecimales válidos.' }
   }
   if (normalizedEmail && (!normalizedEmail.includes('@') || normalizedEmail.length < 5)) {
     return { success: false, error: 'Por favor ingresá una dirección de email válida.' }
@@ -2101,8 +2110,8 @@ export async function lookupPlayerBookings(query: {
             depositAmount: deposit,
             balanceRemaining: Math.max(0, total - deposit),
             customerName: String(b.customer_name || 'Jugador'),
-            customerEmail: String(b.customer_email || ''),
-            customerPhone: String(b.customer_phone || ''),
+            customerEmail: maskPublicEmail(b.customer_email),
+            customerPhone: maskPublicPhone(b.customer_phone),
             createdAt: String(b.created_at || new Date().toISOString()),
             receiptUrl: `/reserva/${rawId}/confirmado`,
           })
@@ -2376,47 +2385,49 @@ export async function getBookingPublicReceipt(bookingId: string): Promise<{ succ
       }
     }
 
-    // 2. Fallback a venues si es un demo booking
-    const today = getArgentinaTodayIso()
-    const venueBookings = [
-      ...getVenueBookings('venue-main', today),
-      ...getVenueBookings('padel-norte', today)
-    ]
-    const foundVenue = venueBookings.find(vb => 
-      vb.id === cleanId || vb.id.toUpperCase().endsWith(cleanId.toUpperCase())
-    )
+    // 2. Fallback a venues en memoria solo en entornos de desarrollo local
+    if (process.env.NODE_ENV !== 'production') {
+      const today = getArgentinaTodayIso()
+      const venueBookings = [
+        ...getVenueBookings('venue-main', today),
+        ...getVenueBookings('padel-norte', today)
+      ]
+      const foundVenue = venueBookings.find(vb => 
+        vb.id === cleanId || vb.id.toUpperCase().endsWith(cleanId.toUpperCase())
+      )
 
-    if (foundVenue) {
-      const rawId = foundVenue.id
-      const shortCode = rawId.slice(-6).toUpperCase()
-      const total = foundVenue.total_amount_ars || 14000
-      const deposit = foundVenue.deposit_amount_ars || 7000
-      const courtName = Array.isArray(foundVenue.courts) 
-        ? foundVenue.courts[0]?.name || 'Cancha 1'
-        : foundVenue.courts?.name || 'Cancha 1'
+      if (foundVenue) {
+        const rawId = foundVenue.id
+        const shortCode = rawId.slice(-6).toUpperCase()
+        const total = foundVenue.total_amount_ars || 14000
+        const deposit = foundVenue.deposit_amount_ars || 7000
+        const courtName = Array.isArray(foundVenue.courts) 
+          ? foundVenue.courts[0]?.name || 'Cancha 1'
+          : foundVenue.courts?.name || 'Cancha 1'
 
-      return {
-        success: true,
-        data: {
-          id: rawId,
-          shortCode,
-          clubName: 'Padel Norte Club',
-          clubSlug: 'padel-norte',
-          clubPhone: '+5493814112233',
-          clubAddress: 'Av. Aconquija 2100, Yerba Buena',
-          googleMapsUrl: 'https://maps.google.com/?q=Av.+Aconquija+2100,+Yerba+Buena',
-          courtName,
-          sport: 'Pádel',
-          date: foundVenue.starts_at ? getArgentinaTodayIso(new Date(foundVenue.starts_at)) : getArgentinaTodayIso(),
-          dateFormatted: foundVenue.starts_at ? new Date(foundVenue.starts_at).toLocaleDateString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }) : 'Hoy',
-          time: foundVenue.starts_at ? getArgentinaTimeStr(new Date(foundVenue.starts_at)) : '19:00',
-          customerName: foundVenue.customer_name || 'Jugador',
-          totalAmount: total,
-          depositAmount: deposit,
-          balanceRemaining: Math.max(0, total - deposit),
-          paymentMethod: 'TRANSFER',
-          bankAlias: 'PADEL.NORTE.MP',
-          status: foundVenue.status || 'CONFIRMED'
+        return {
+          success: true,
+          data: {
+            id: rawId,
+            shortCode,
+            clubName: 'Padel Norte Club',
+            clubSlug: 'padel-norte',
+            clubPhone: '+5493814112233',
+            clubAddress: 'Av. Aconquija 2100, Yerba Buena',
+            googleMapsUrl: 'https://maps.google.com/?q=Av.+Aconquija+2100,+Yerba+Buena',
+            courtName,
+            sport: 'Pádel',
+            date: foundVenue.starts_at ? getArgentinaTodayIso(new Date(foundVenue.starts_at)) : getArgentinaTodayIso(),
+            dateFormatted: foundVenue.starts_at ? new Date(foundVenue.starts_at).toLocaleDateString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }) : 'Hoy',
+            time: foundVenue.starts_at ? getArgentinaTimeStr(new Date(foundVenue.starts_at)) : '19:00',
+            customerName: foundVenue.customer_name || 'Jugador',
+            totalAmount: total,
+            depositAmount: deposit,
+            balanceRemaining: Math.max(0, total - deposit),
+            paymentMethod: 'TRANSFER',
+            bankAlias: 'PADEL.NORTE.MP',
+            status: foundVenue.status || 'CONFIRMED'
+          }
         }
       }
     }
@@ -2623,9 +2634,6 @@ export async function cancelBookingByPlayer(
           if (wlResult.hasWaitlistMatch) {
             waitlistInfo = {
               waitlistNotified: true,
-              waitlistCustomerName: wlResult.notifiedEntry?.customer_name,
-              waitlistCustomerPhone: wlResult.notifiedEntry?.customer_phone,
-              waitlistWhatsAppUrl: wlResult.whatsAppUrl,
             }
           }
         }
@@ -2732,15 +2740,12 @@ export async function getMatchSplitDetails(
         if (p.notes && p.notes.includes('Split payment')) {
           const matchName = p.notes.match(/Jugador:\s*([^()]+)/)
           const name = matchName ? matchName[1].trim() : `Amigo #${idx + 1}`
-          const matchPhone = p.notes.match(/\(([^)]+)\)/)
-          const phone = matchPhone ? matchPhone[1].trim() : undefined
           const amount = (Number(p.amount_ars) || 0)
 
           totalCollected += amount
           shares.push({
             id: p.id,
             playerName: name,
-            playerPhone: phone !== 'Sin tel' ? phone : undefined,
             amountArs: amount,
             status: 'PAID',
             paidAt: p.registered_at,

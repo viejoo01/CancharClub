@@ -27,6 +27,7 @@ import {
   AlertTriangle,
   ChevronRight,
   Copy,
+  LogIn,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -131,6 +132,14 @@ function getVisualProps(type: NotificationType) {
         iconBg: 'bg-amber-500/15 text-amber-400 border-amber-500/30',
         badge: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
         label: 'Stock Cantina',
+      }
+    case 'CLUB_LOGIN':
+      return {
+        icon: LogIn,
+        border: 'border-l-cyan-500',
+        iconBg: 'bg-cyan-500/15 text-cyan-400 border-cyan-500/30',
+        badge: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40',
+        label: 'Ingreso al Club',
       }
     default:
       return {
@@ -461,7 +470,7 @@ export default function NotificationsPage() {
               }`}
             >
               <ShieldAlert className="w-3.5 h-3.5" />
-              <span>Sistema ({stats.systemCount})</span>
+              <span>Sistema y Accesos ({stats.systemCount})</span>
             </button>
           </div>
 

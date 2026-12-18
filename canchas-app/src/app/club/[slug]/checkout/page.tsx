@@ -43,7 +43,6 @@ import type { SportType } from '@/types/database'
 import { getClubBySlug, getClubBankDetails, type ClubData } from '@/config/clubs-catalog'
 import { getDefaultPlayersCount, validateSelectedExtras } from '@/lib/aerial-map-utils'
 import { getClubPublicData } from '@/actions/club.actions'
-import { markWaitlistAsClaimed } from '@/actions/waitlist.actions'
 
 function CheckoutContent({ params }: { params: Promise<{ slug: string }> }) {
   const router = useRouter()
@@ -481,9 +480,8 @@ function CheckoutContent({ params }: { params: Promise<{ slug: string }> }) {
         }
       } catch {}
 
-      // Si venía de reclamo de lista de espera, marcarlo como completado y limpiar local storage
+      // Limpiar estado local de reclamo de lista de espera (el servidor ya marcó CLAIMED en initiateBookingCheckout)
       if (activeClaimToken) {
-        markWaitlistAsClaimed(activeClaimToken).catch(() => {})
         try {
           if (typeof window !== 'undefined') {
             localStorage.removeItem('canchar_active_waitlist')

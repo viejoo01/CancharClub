@@ -290,16 +290,36 @@ export async function updateOrderStatus(
       .maybeSingle()
 
     const orderTenantId = order?.tenant_id
+    let verifiedAuditRow: { id: string; tenant_id: string; new_data: unknown } | null = null
+
     if (orderTenantId) {
       const auth = await assertTenantMember(orderTenantId)
       if (!auth.authorized) {
         return { success: false, error: auth.error || 'Sin permisos para actualizar pedidos de este club' }
       }
     } else {
-      const auth = await assertTenantMember()
-      if (!auth.authorized) {
-        return { success: false, error: auth.error || 'Sin permisos para actualizar pedidos' }
+      const { data: auditRows } = await supabase
+        .from('audit_log')
+        .select('id, tenant_id, new_data')
+        .eq('record_id', orderId)
+        .eq('action', 'COURT_ORDER')
+        .limit(1)
+
+      const candidateRow = auditRows?.[0]
+      if (!candidateRow?.tenant_id) {
+        return { success: false, error: 'Pedido no encontrado.' }
       }
+
+      const auth = await assertTenantMember(candidateRow.tenant_id)
+      if (!auth.authorized) {
+        return { success: false, error: auth.error || 'Sin permisos para actualizar pedidos de este club' }
+      }
+      verifiedAuditRow = candidateRow
+    }
+
+    const effectiveTenantId = orderTenantId || verifiedAuditRow?.tenant_id || ''
+    if (!effectiveTenantId) {
+      return { success: false, error: 'No se pudo verificar la pertenencia del pedido.' }
     }
 
     const previousStatus = order?.status
@@ -322,15 +342,20 @@ export async function updateOrderStatus(
 
     // Fallback si court_orders no existe
     if (error && (error.code === 'PGRST205' || error.message.includes('court_orders') || error.message.includes('schema cache'))) {
-      const { data: auditRows } = await supabase
-        .from('audit_log')
-        .select('*')
-        .eq('record_id', orderId)
-        .eq('action', 'COURT_ORDER')
-        .limit(1)
+      let auditRow = verifiedAuditRow
+      if (!auditRow) {
+        const { data: auditRows } = await supabase
+          .from('audit_log')
+          .select('id, tenant_id, new_data')
+          .eq('tenant_id', effectiveTenantId)
+          .eq('record_id', orderId)
+          .eq('action', 'COURT_ORDER')
+          .limit(1)
+        auditRow = auditRows?.[0] || null
+      }
 
-      if (auditRows && auditRows.length > 0) {
-        const currentData = (auditRows[0].new_data ?? {}) as Record<string, unknown>
+      if (auditRow) {
+        const currentData = (auditRow.new_data ?? {}) as Record<string, unknown>
         const updatedData = {
           ...currentData,
           status,
@@ -340,7 +365,8 @@ export async function updateOrderStatus(
         await supabase
           .from('audit_log')
           .update({ new_data: updatedData })
-          .eq('id', auditRows[0].id)
+          .eq('id', auditRow.id)
+          .eq('tenant_id', effectiveTenantId)
         
         revalidatePath('/dashboard/cantina')
         return { success: true }
@@ -595,7 +621,7 @@ const DEMO_PRODUCT_NAMES = new Set([
   'papas fritas / mani snack'
 ])
 
-export async function fetchFreshCantinaProducts(cleanTenantId: string): Promise<CantinaProduct[]> {
+async function fetchFreshCantinaProducts(cleanTenantId: string): Promise<CantinaProduct[]> {
   const cleanId = cleanTenantId.trim()
   if (!cleanId) return []
 
@@ -861,6 +887,11 @@ export async function getCantinaProducts(tenantId: string): Promise<CantinaProdu
     }
 
     const cleanTenantId = tenantId.trim()
+    const auth = await assertTenantMember(cleanTenantId)
+    if (!auth.authorized) {
+      return []
+    }
+
     const cached = cantinaProductsCache.get(cleanTenantId)
     if (cached && Date.now() - cached.timestamp < CANTINA_CACHE_TTL_MS) {
       return cached.data
@@ -871,6 +902,54 @@ export async function getCantinaProducts(tenantId: string): Promise<CantinaProdu
     return productsList
   } catch (err) {
     console.error('[getCantinaProducts] Error:', err)
+    return []
+  }
+}
+
+/**
+ * Menú público sanitizado para jugadores en /club/[slug]/pedido (sin costos internos ni stock mínimo).
+ */
+export async function getPublicCantinaMenu(
+  tenantId: string
+): Promise<Array<{ id: string; name: string; category: string; price: number; stock: number; is_active: boolean }>> {
+  try {
+    const cleanTenantId = typeof tenantId === 'string' ? tenantId.trim() : ''
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanTenantId)) {
+      return []
+    }
+
+    const supabase = await createServiceClient()
+    const { data: tenantRow } = await supabase
+      .from('tenants')
+      .select('is_active')
+      .eq('id', cleanTenantId)
+      .maybeSingle()
+
+    if (!tenantRow || tenantRow.is_active === false) {
+      return []
+    }
+
+    const cached = cantinaProductsCache.get(cleanTenantId)
+    const productsList = (cached && Date.now() - cached.timestamp < CANTINA_CACHE_TTL_MS)
+      ? cached.data
+      : await fetchFreshCantinaProducts(cleanTenantId)
+
+    if (!cached || Date.now() - cached.timestamp >= CANTINA_CACHE_TTL_MS) {
+      cantinaProductsCache.set(cleanTenantId, { data: productsList, timestamp: Date.now() })
+    }
+
+    return productsList
+      .filter((p) => p.is_active !== false)
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        category: p.category,
+        price: p.price,
+        stock: p.stock,
+        is_active: p.is_active !== false,
+      }))
+  } catch (err) {
+    console.error('[getPublicCantinaMenu] Error:', err)
     return []
   }
 }

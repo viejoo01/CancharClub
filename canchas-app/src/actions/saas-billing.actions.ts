@@ -239,7 +239,7 @@ export async function getClubPlanDetails(tenantIdParam?: string): Promise<ClubPl
       } catch {}
     }
 
-    const cookieTrialForfeited = cookieStore.get('demo_trial_forfeited')?.value === 'true'
+    const cookieTrialForfeited = !isProd && cookieStore.get('demo_trial_forfeited')?.value === 'true'
     if (cookieTrialForfeited) {
       trialForfeited = true
     }
@@ -247,12 +247,11 @@ export async function getClubPlanDetails(tenantIdParam?: string): Promise<ClubPl
     if (trialForfeited) {
       trialEndsAt = new Date('2000-01-01T00:00:00.000Z').toISOString()
     } else {
-      // Asegurar que no quede la cookie global no particionada
-      if (cookieStore.has('demo_terms_accepted_at')) {
+      if (!isProd && cookieStore.has('demo_terms_accepted_at')) {
         cookieStore.delete('demo_terms_accepted_at')
       }
 
-      const cookieTrialEndsAt = cookieStore.get('demo_trial_ends_at')?.value
+      const cookieTrialEndsAt = !isProd ? cookieStore.get('demo_trial_ends_at')?.value : undefined
       if (!trialEndsAt && cookieTrialEndsAt) {
         trialEndsAt = cookieTrialEndsAt
       } else if (!trialEndsAt && tenant?.created_at) {
@@ -322,7 +321,7 @@ export async function getClubPlanDetails(tenantIdParam?: string): Promise<ClubPl
       const cents = Number(r.price_cents) || 0
       if (cents <= 0) return false
       const isDummySeed = Boolean(r.name && r.name.startsWith('Tarifa Estándar') && cents === 3000000)
-      const isNewClub = tenantRow?.is_active === false || tenantRow?.subscription_status === 'PAYMENT_PENDING' || cookieStore.get('new_club_pending_activation')?.value === 'true'
+      const isNewClub = tenantRow?.is_active === false || tenantRow?.subscription_status === 'PAYMENT_PENDING' || (!isProd && cookieStore.get('new_club_pending_activation')?.value === 'true')
       if (isDummySeed && isNewClub) {
         return false
       }
@@ -681,10 +680,12 @@ export async function recordClubSubscriptionPayment(tenantId: string, notes?: st
     })
     .eq('id', tenantId)
 
-  const cookieStore = await cookies()
-  cookieStore.set('demo_subscription_status', 'ACTIVE', { path: '/', maxAge: 60 * 60 * 24 * 30 })
-  cookieStore.set('demo_is_active', 'true', { path: '/', maxAge: 60 * 60 * 24 * 30 })
-  cookieStore.delete('new_club_pending_activation')
+  if (process.env.NODE_ENV !== 'production') {
+    const cookieStore = await cookies()
+    cookieStore.set('demo_subscription_status', 'ACTIVE', { path: '/', maxAge: 60 * 60 * 24 * 30 })
+    cookieStore.set('demo_is_active', 'true', { path: '/', maxAge: 60 * 60 * 24 * 30 })
+    cookieStore.delete('new_club_pending_activation')
+  }
 
   revalidatePath('/superadmin')
   revalidatePath('/dashboard/plan')
@@ -747,8 +748,14 @@ export async function createTenantInvoicePreference(tenantId: string, invoiceId?
   const mpToken = process.env.MP_ACCESS_TOKEN
   const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'
 
-  // Si las credenciales son de prueba o mock, proveer link directo o simulación segura
+  // Si las credenciales son de prueba o mock, rechazar en producción (Fail-Closed)
   if (!mpToken || mpToken.startsWith('TEST-0000000000000000')) {
+    if (process.env.NODE_ENV === 'production') {
+      return {
+        success: false,
+        error: 'Pasarela de cobro Mercado Pago no configurada en producción.',
+      }
+    }
     const mockPreferenceId = `mock_pref_saas_${Date.now()}`
     if (invoiceId && invoiceId !== invoice.id) {
       await serviceClient
@@ -827,7 +834,6 @@ export async function createTenantInvoicePreference(tenantId: string, invoiceId?
     return {
       success: false,
       error: err instanceof Error ? err.message : 'Error al conectar con Mercado Pago',
-      initPoint: `${appUrl}/billing/suspended?pay_simulated=true&tenant_id=${tenantId}&invoice_id=${invoice.id}&amount=${amountToPay}`,
     }
   }
 }
@@ -921,11 +927,13 @@ export async function recordTenantInvoicePayment(tenantId: string, invoiceId?: s
     })
     .eq('id', tenantId)
 
-  // 3. Sincronizar cookie de sesión activa
-  const cookieStore = await cookies()
-  cookieStore.set('demo_subscription_status', 'ACTIVE', { path: '/', maxAge: 60 * 60 * 24 * 30 })
-  cookieStore.set('demo_is_active', 'true', { path: '/', maxAge: 60 * 60 * 24 * 30 })
-  cookieStore.delete('new_club_pending_activation')
+  // 3. Sincronizar cookie de sesión activa (solo fuera de producción)
+  if (process.env.NODE_ENV !== 'production') {
+    const cookieStore = await cookies()
+    cookieStore.set('demo_subscription_status', 'ACTIVE', { path: '/', maxAge: 60 * 60 * 24 * 30 })
+    cookieStore.set('demo_is_active', 'true', { path: '/', maxAge: 60 * 60 * 24 * 30 })
+    cookieStore.delete('new_club_pending_activation')
+  }
 
   revalidatePath('/dashboard')
   revalidatePath('/billing/suspended')
@@ -955,11 +963,13 @@ export async function updateTenantSubscriptionStatus(tenantId: string, newStatus
     })
     .eq('id', tenantId)
 
-  const cookieStore = await cookies()
-  cookieStore.set('demo_subscription_status', newStatus, { path: '/', maxAge: 60 * 60 * 24 * 30 })
-  cookieStore.set('demo_is_active', isActive ? 'true' : 'false', { path: '/', maxAge: 60 * 60 * 24 * 30 })
-  if (isActive) {
-    cookieStore.delete('new_club_pending_activation')
+  if (process.env.NODE_ENV !== 'production') {
+    const cookieStore = await cookies()
+    cookieStore.set('demo_subscription_status', newStatus, { path: '/', maxAge: 60 * 60 * 24 * 30 })
+    cookieStore.set('demo_is_active', isActive ? 'true' : 'false', { path: '/', maxAge: 60 * 60 * 24 * 30 })
+    if (isActive) {
+      cookieStore.delete('new_club_pending_activation')
+    }
   }
 
   revalidatePath('/dashboard')
@@ -1052,85 +1062,6 @@ export async function confirmPreapprovalSubscriptionFromMercadoPago(
   }
 
   return confirmPreapprovalSubscriptionFromMercadoPagoInternal(resolvedTenantId, preapprovalIdParam)
-}
-
-/**
- * Consulta la API oficial de Mercado Pago para resolver el `payment_method_id`
- * y el `issuer_id` exacto de un BIN bancario (por ej. Ualá -> debmaster, issuer 12817; Visa Débito -> debvisa, issuer 1).
- */
-export async function resolveCardPaymentMethodAndIssuer(
-  bin: string,
-  preferredBrand: string,
-  mpToken: string,
-  publicKey?: string
-): Promise<{ paymentMethodId: string; issuerId?: number; brandName: string }> {
-  const cleanBin = bin.slice(0, 6)
-
-  // Candidatos ordenados según la marca detectada
-  const candidates: string[] = []
-  if (preferredBrand === 'VISA') {
-    candidates.push('debvisa', 'visa')
-  } else if (preferredBrand === 'MASTERCARD') {
-    candidates.push('debmaster', 'master')
-  } else if (preferredBrand === 'CABAL') {
-    candidates.push('debcabal', 'cabal')
-  } else if (preferredBrand === 'AMEX') {
-    candidates.push('amex')
-  } else if (preferredBrand === 'NARANJA') {
-    candidates.push('naranja')
-  } else {
-    candidates.push('debmaster', 'debvisa', 'master', 'visa', 'debcabal', 'cabal', 'amex', 'naranja')
-  }
-
-  // 1. Probar vía /v1/payment_methods/card_issuers con Access Token
-  for (const methodId of candidates) {
-    try {
-      const res = await fetch(
-        `https://api.mercadopago.com/v1/payment_methods/card_issuers?bin=${cleanBin}&payment_method_id=${methodId}`,
-        {
-          headers: { Authorization: `Bearer ${mpToken}` },
-        }
-      )
-      if (res.ok) {
-        const issuers = await res.json()
-        if (Array.isArray(issuers) && issuers.length > 0) {
-          const matchedIssuer = issuers[0]
-          return {
-            paymentMethodId: methodId,
-            issuerId: matchedIssuer?.id ? Number(matchedIssuer.id) : undefined,
-            brandName: matchedIssuer?.name || methodId.toUpperCase(),
-          }
-        }
-      }
-    } catch {}
-  }
-
-  // 2. Si no encontró por card_issuers, probar con /v1/payment_methods/search si hay public_key
-  if (publicKey) {
-    try {
-      const res = await fetch(
-        `https://api.mercadopago.com/v1/payment_methods/search?bin=${cleanBin}&public_key=${publicKey}`
-      )
-      if (res.ok) {
-        const data = await res.json()
-        const results = (data.results || []) as Array<{ id: string; name?: string; issuer?: { id?: number } }>
-        for (const methodId of candidates) {
-          const match = results.find((r) => r.id === methodId)
-          if (match) {
-            return {
-              paymentMethodId: match.id,
-              issuerId: match.issuer?.id ? Number(match.issuer.id) : undefined,
-              brandName: match.name || match.id.toUpperCase(),
-            }
-          }
-        }
-      }
-    } catch {}
-  }
-
-  // 3. Fallback predeterminado según marca
-  const fallback = preferredBrand === 'VISA' ? 'visa' : preferredBrand === 'MASTERCARD' ? 'master' : 'visa'
-  return { paymentMethodId: fallback, brandName: preferredBrand }
 }
 
 /**
@@ -1397,7 +1328,7 @@ export async function acceptClubTermsAction(tenantIdParam?: string): Promise<{ s
     }
 
     if (!targetTenantId) {
-      targetTenantId = cookieStore.get('canchar_tenant_id')?.value || cookieStore.get('demo_tenant_id')?.value
+      targetTenantId = cookieStore.get('canchar_tenant_id')?.value || (process.env.NODE_ENV !== 'production' ? cookieStore.get('demo_tenant_id')?.value : undefined)
     }
 
     if (!targetTenantId) {
@@ -1440,8 +1371,9 @@ export async function acceptClubTermsAction(tenantIdParam?: string): Promise<{ s
       return { success: false, error: error.message }
     }
 
-    // Asegurar que se elimine cualquier cookie global residual para que cada club tenga su propio estado
-    cookieStore.delete('demo_terms_accepted_at')
+    if (process.env.NODE_ENV !== 'production') {
+      cookieStore.delete('demo_terms_accepted_at')
+    }
 
     revalidatePath('/dashboard/plan')
     revalidatePath('/dashboard')
@@ -1466,7 +1398,7 @@ export async function requestSubscriptionRevocationAction(
 
     if (!targetTenantId) {
       const cookieStore = await cookies()
-      targetTenantId = cookieStore.get('canchar_tenant_id')?.value || cookieStore.get('demo_tenant_id')?.value
+      targetTenantId = cookieStore.get('canchar_tenant_id')?.value || (process.env.NODE_ENV !== 'production' ? cookieStore.get('demo_tenant_id')?.value : undefined)
     }
 
     if (!targetTenantId) {
@@ -1551,11 +1483,13 @@ export async function requestSubscriptionRevocationAction(
       console.error('Error updating saas_subscriptions notes on revocation:', subErr)
     }
 
-    // Sincronizar cookie
-    try {
-      const cookieStore = await cookies()
-      cookieStore.set('demo_cancel_at_period_end', 'true', { path: '/' })
-    } catch {}
+    // Sincronizar cookie (solo fuera de producción)
+    if (process.env.NODE_ENV !== 'production') {
+      try {
+        const cookieStore = await cookies()
+        cookieStore.set('demo_cancel_at_period_end', 'true', { path: '/' })
+      } catch {}
+    }
 
     // Telemetría inmediata al Superadmin
     sendSuperadminAlert({
@@ -1591,7 +1525,7 @@ export async function undoSubscriptionRevocationAction(
 
     if (!targetTenantId) {
       const cookieStore = await cookies()
-      targetTenantId = cookieStore.get('canchar_tenant_id')?.value || cookieStore.get('demo_tenant_id')?.value
+      targetTenantId = cookieStore.get('canchar_tenant_id')?.value || (process.env.NODE_ENV !== 'production' ? cookieStore.get('demo_tenant_id')?.value : undefined)
     }
 
     if (!targetTenantId) {
@@ -1657,12 +1591,14 @@ export async function undoSubscriptionRevocationAction(
       return { success: false, error: error.message }
     }
 
-    try {
-      const cookieStore = await cookies()
-      cookieStore.delete('demo_cancel_at_period_end')
-      cookieStore.delete('demo_trial_ends_at')
-      cookieStore.set('demo_trial_forfeited', 'true', { path: '/' })
-    } catch {}
+    if (process.env.NODE_ENV !== 'production') {
+      try {
+        const cookieStore = await cookies()
+        cookieStore.delete('demo_cancel_at_period_end')
+        cookieStore.delete('demo_trial_ends_at')
+        cookieStore.set('demo_trial_forfeited', 'true', { path: '/' })
+      } catch {}
+    }
 
     // Telemetría inmediata al Superadmin
     sendSuperadminAlert({
@@ -1754,8 +1690,13 @@ export async function verifyAndApplyReactivationPaymentAction(params: {
     })
   }
 
+  const cleanPaymentId = String(paymentId || '').trim()
+  if (!cleanPaymentId || !/^[A-Za-z0-9_-]{4,64}$/.test(cleanPaymentId)) {
+    return { success: false, error: 'Identificador de pago inválido.' }
+  }
+
   try {
-    const res = await fetch(`https://api.mercadopago.com/v1/payments/${paymentId}`, {
+    const res = await fetch(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(cleanPaymentId)}`, {
       headers: {
         Authorization: `Bearer ${mpToken}`,
         'Content-Type': 'application/json',
@@ -1768,23 +1709,56 @@ export async function verifyAndApplyReactivationPaymentAction(params: {
     }
 
     const payment = await res.json()
-    if (payment.status !== 'approved') {
-      return { success: false, error: `El pago aún no está aprobado (Estado: ${payment.status})` }
+    if (payment.status !== 'approved' || payment.status_detail !== 'accredited') {
+      return {
+        success: false,
+        error: `El pago no está acreditado en Mercado Pago (Estado: ${payment.status || 'desconocido'} / ${payment.status_detail || 'pendiente'})`,
+      }
     }
 
     const extRef = String(payment.external_reference || '')
-    if (!extRef.includes(tenantId)) {
+    const matchesExactTenant =
+      extRef.startsWith(`reactivation_tenant_${tenantId}_`) ||
+      extRef.startsWith(`saas_tenant_${tenantId}_`)
+    if (!matchesExactTenant) {
       return { success: false, error: 'El pago no corresponde a este club' }
     }
 
-    const details = await getClubReactivationDetails(tenantId)
+    const details = await getClubReactivationDetailsInternal(tenantId)
+    const expectedMinAmount = Math.max(15, Number(details.reactivation.totalAmount) || 0)
+    const paidAmount = Number(payment.transaction_amount) || 0
+    if (paidAmount <= 0 || paidAmount < expectedMinAmount) {
+      return {
+        success: false,
+        error: 'El importe acreditado es menor al total adeudado para reactivar el club.',
+      }
+    }
+
+    // Anti-replay atómico: registrar el payment_id en processed_payments antes de reactivar
+    const verifiedPayId = String(payment.id || cleanPaymentId)
+    const serviceClient = await createServiceClient()
+    const { error: replayErr } = await serviceClient.from('processed_payments').insert({
+      payment_id: verifiedPayId,
+      source: 'reactivation',
+      tenant_id: tenantId,
+      amount_cents: Math.round(paidAmount * 100),
+      processed_at: new Date().toISOString(),
+    })
+    if (replayErr) {
+      if (replayErr.code === '23505') {
+        return { success: false, error: 'Este pago ya fue utilizado para reactivar el servicio.' }
+      }
+      console.error('[verifyAndApplyReactivationPaymentAction] Anti-replay insert error:', replayErr.message)
+      return { success: false, error: 'No se pudo validar la unicidad del comprobante de pago.' }
+    }
+
     return applyReactivationPaymentInternal({
       tenantId,
-      totalPaid: Number(payment.transaction_amount) || details.reactivation.totalAmount,
+      totalPaid: paidAmount,
       daysOverdue: details.reactivation.daysOverdue,
       surchargeAmount: details.reactivation.surchargeAmount,
       paymentMethod: 'MERCADO_PAGO',
-      notes: `Reactivación acreditada vía Mercado Pago #${payment.id}`,
+      notes: `Reactivación acreditada vía Mercado Pago #${verifiedPayId}`,
     })
   } catch (err) {
     console.error('[verifyAndApplyReactivationPaymentAction] Error:', err)
@@ -1895,7 +1869,7 @@ export async function recordAutoDebitAlertAction(params: {
 
     if (!targetTenantId) {
       const cookieStore = await cookies()
-      targetTenantId = cookieStore.get('canchar_tenant_id')?.value || cookieStore.get('demo_tenant_id')?.value
+      targetTenantId = cookieStore.get('canchar_tenant_id')?.value || (process.env.NODE_ENV !== 'production' ? cookieStore.get('demo_tenant_id')?.value : undefined)
     }
 
     if (!targetTenantId) {
@@ -1948,7 +1922,7 @@ export async function getAutoDebitAlertsAction(
 
     if (!targetTenantId) {
       const cookieStore = await cookies()
-      targetTenantId = cookieStore.get('canchar_tenant_id')?.value || cookieStore.get('demo_tenant_id')?.value
+      targetTenantId = cookieStore.get('canchar_tenant_id')?.value || (process.env.NODE_ENV !== 'production' ? cookieStore.get('demo_tenant_id')?.value : undefined)
     }
 
     if (!targetTenantId) {
@@ -2006,7 +1980,7 @@ export async function dismissAutoDebitAlertAction(
 
     if (!targetTenantId) {
       const cookieStore = await cookies()
-      targetTenantId = cookieStore.get('canchar_tenant_id')?.value || cookieStore.get('demo_tenant_id')?.value
+      targetTenantId = cookieStore.get('canchar_tenant_id')?.value || (process.env.NODE_ENV !== 'production' ? cookieStore.get('demo_tenant_id')?.value : undefined)
     }
 
     if (!targetTenantId) {
@@ -2086,7 +2060,7 @@ export async function clearAutoDebitAlertsAction(
 
     if (!targetTenantId) {
       const cookieStore = await cookies()
-      targetTenantId = cookieStore.get('canchar_tenant_id')?.value || cookieStore.get('demo_tenant_id')?.value
+      targetTenantId = cookieStore.get('canchar_tenant_id')?.value || (process.env.NODE_ENV !== 'production' ? cookieStore.get('demo_tenant_id')?.value : undefined)
     }
 
     if (!targetTenantId) {

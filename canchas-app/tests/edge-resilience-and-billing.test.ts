@@ -118,6 +118,10 @@ vi.mock('@/actions/waitlist.actions', () => ({
   advanceWaitlistCascade: vi.fn(async () => {}),
 }))
 
+vi.mock('@/lib/waitlist-internal.server', () => ({
+  advanceWaitlistCascade: vi.fn(async () => {}),
+}))
+
 vi.mock('@/lib/billing/saas-billing-internal.server', () => ({
   syncPreapprovalAmountIfNeeded: hoisted.syncPreapprovalAmountIfNeededMock,
   executeTenantAutoDebit: hoisted.executeTenantAutoDebitMock,

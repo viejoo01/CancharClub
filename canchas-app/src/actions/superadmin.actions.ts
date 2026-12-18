@@ -512,6 +512,7 @@ export interface SuperadminUserItem {
   tenant_slug: string | null
   created_at: string
   password?: string
+  is_banned?: boolean
 }
 
 export async function getSuperadminUsers(): Promise<{ success: boolean; data: SuperadminUserItem[] }> {
@@ -533,10 +534,13 @@ export async function getSuperadminUsers(): Promise<{ success: boolean; data: Su
     const { data: authList } = await supabase.auth.admin.listUsers({ page: 1, perPage: 1000 })
     const emailMap: Record<string, string> = {}
     const phoneMap: Record<string, string> = {}
+    const bannedMap: Record<string, boolean> = {}
     if (authList?.users) {
       authList.users.forEach(u => {
         emailMap[u.id] = u.email || ''
         phoneMap[u.id] = (u.user_metadata?.phone as string) || ''
+        const bannedUntil = (u as unknown as { banned_until?: string | null }).banned_until
+        bannedMap[u.id] = Boolean(bannedUntil && new Date(bannedUntil).getTime() > Date.now())
       })
     }
 
@@ -553,6 +557,7 @@ export async function getSuperadminUsers(): Promise<{ success: boolean; data: Su
         tenant_slug: t?.slug || null,
         created_at: p.created_at || '',
         password: '',
+        is_banned: bannedMap[p.id] || false,
       }
     })
 
@@ -560,6 +565,7 @@ export async function getSuperadminUsers(): Promise<{ success: boolean; data: Su
     const profileUserIds = new Set(profiles.map(p => p.id))
     for (const u of authList?.users || []) {
       if (!profileUserIds.has(u.id)) {
+        const bannedUntil = (u as unknown as { banned_until?: string | null }).banned_until
         formatted.push({
           id: u.id,
           full_name: (u.user_metadata?.full_name as string) || (u.email?.split('@')[0] || 'Usuario'),
@@ -571,6 +577,7 @@ export async function getSuperadminUsers(): Promise<{ success: boolean; data: Su
           tenant_slug: null,
           created_at: u.created_at || '',
           password: '',
+          is_banned: Boolean(bannedUntil && new Date(bannedUntil).getTime() > Date.now()),
         })
       }
     }
@@ -1845,6 +1852,196 @@ export async function getTenantDiagnosticDetails(tenantId: string): Promise<{
         code?: string
       }>,
     }
+  }
+}
+
+// ─── CARPETA "ALERTAS / NOTIFICACIONES" & GESTIÓN DE BLOQUEO DE USUARIOS ─────
+
+export interface SuperadminAlertRecord {
+  id: string
+  event: string
+  title: string
+  clubName: string
+  clubSlug: string | null
+  tenantId: string | null
+  actorEmail: string | null
+  ipAddress: string | null
+  priority: 'NORMAL' | 'HIGH' | 'URGENT'
+  details: Record<string, string | number | boolean | null | undefined>
+  createdAt: string
+  isRead: boolean
+}
+
+export async function getSuperadminAlertsAction(filter?: {
+  event?: string
+  limit?: number
+}): Promise<{ success: boolean; alerts: SuperadminAlertRecord[]; unreadCount: number; error?: string }> {
+  const auth = await assertSuperadmin()
+  if (!auth.authorized) {
+    return { success: false, alerts: [], unreadCount: 0, error: auth.error || 'Acceso denegado' }
+  }
+
+  try {
+    const supabase = await createServiceClient()
+    const limit = Math.min(Math.max(filter?.limit ?? 100, 1), 250)
+
+    const [alertsRes, readStateRes] = await Promise.all([
+      supabase
+        .from('audit_log')
+        .select('id, tenant_id, new_data, created_at')
+        .eq('action', 'SUPERADMIN_ALERT')
+        .eq('table_name', 'superadmin_alerts')
+        .order('created_at', { ascending: false })
+        .limit(limit),
+      supabase
+        .from('audit_log')
+        .select('new_data')
+        .eq('action', 'SUPERADMIN_ALERTS_READ_STATE')
+        .eq('table_name', 'superadmin_alerts')
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+    ])
+
+    if (alertsRes.error) {
+      return { success: false, alerts: [], unreadCount: 0, error: alertsRes.error.message }
+    }
+
+    const readState = (readStateRes.data?.new_data ?? {}) as {
+      readIds?: unknown
+      readAllBefore?: unknown
+    }
+    const readIds = new Set(
+      Array.isArray(readState.readIds) ? readState.readIds.map((x) => String(x)) : []
+    )
+    const readAllBefore = typeof readState.readAllBefore === 'string' ? Date.parse(readState.readAllBefore) : 0
+
+    const mapped: SuperadminAlertRecord[] = []
+    for (const row of alertsRes.data || []) {
+      const data = (row.new_data ?? {}) as Record<string, unknown>
+      const event = String(data.event || 'TEST_ALERT')
+      if (filter?.event && filter.event !== 'ALL' && event !== filter.event) {
+        continue
+      }
+      const createdAt = String(data.createdAt || row.created_at || new Date().toISOString())
+      const createdMs = Date.parse(createdAt)
+      const id = String(row.id)
+      const isRead = readIds.has(id) || (readAllBefore > 0 && !Number.isNaN(createdMs) && createdMs <= readAllBefore)
+
+      mapped.push({
+        id,
+        event,
+        title: String(data.title || 'Alerta de Plataforma'),
+        clubName: String(data.clubName || 'CancharClub'),
+        clubSlug: typeof data.clubSlug === 'string' ? data.clubSlug : null,
+        tenantId: typeof data.tenantId === 'string' ? data.tenantId : (row.tenant_id || null),
+        actorEmail: typeof data.actorEmail === 'string' ? data.actorEmail : null,
+        ipAddress: typeof data.ipAddress === 'string' ? data.ipAddress : null,
+        priority: (['NORMAL', 'HIGH', 'URGENT'].includes(String(data.priority))
+          ? String(data.priority)
+          : 'NORMAL') as 'NORMAL' | 'HIGH' | 'URGENT',
+        details: (typeof data.details === 'object' && data.details !== null
+          ? data.details
+          : {}) as Record<string, string | number | boolean | null | undefined>,
+        createdAt,
+        isRead,
+      })
+    }
+
+    const unreadCount = mapped.filter((a) => !a.isRead).length
+    return { success: true, alerts: mapped, unreadCount }
+  } catch (err) {
+    console.error('[getSuperadminAlertsAction] Exception:', err)
+    return { success: false, alerts: [], unreadCount: 0, error: 'Error al consultar alertas' }
+  }
+}
+
+export async function markSuperadminAlertsReadAction(
+  alertIds: string[] | 'ALL'
+): Promise<{ success: boolean; error?: string }> {
+  const auth = await assertSuperadmin()
+  if (!auth.authorized) {
+    return { success: false, error: auth.error || 'Acceso denegado' }
+  }
+
+  try {
+    const supabase = await createServiceClient()
+    const { data: prevRow } = await supabase
+      .from('audit_log')
+      .select('new_data')
+      .eq('action', 'SUPERADMIN_ALERTS_READ_STATE')
+      .eq('table_name', 'superadmin_alerts')
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle()
+
+    const prevData = (prevRow?.new_data ?? {}) as {
+      readIds?: unknown
+      readAllBefore?: unknown
+    }
+    const prevIds = Array.isArray(prevData.readIds) ? prevData.readIds.map((x) => String(x)) : []
+    const nextState =
+      alertIds === 'ALL'
+        ? {
+            readIds: [],
+            readAllBefore: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          }
+        : {
+            readIds: Array.from(new Set([...prevIds, ...alertIds.map(String)])).slice(-500),
+            readAllBefore: typeof prevData.readAllBefore === 'string' ? prevData.readAllBefore : null,
+            updatedAt: new Date().toISOString(),
+          }
+
+    const { error } = await supabase.from('audit_log').insert({
+      tenant_id: null,
+      user_id: null,
+      action: 'SUPERADMIN_ALERTS_READ_STATE',
+      table_name: 'superadmin_alerts',
+      record_id: crypto.randomUUID(),
+      new_data: nextState,
+    })
+
+    if (error) {
+      return { success: false, error: error.message }
+    }
+
+    revalidatePath('/superadmin')
+    return { success: true }
+  } catch (err) {
+    console.error('[markSuperadminAlertsReadAction] Exception:', err)
+    return { success: false, error: 'Error al guardar estado de lectura' }
+  }
+}
+
+export async function toggleUserStatusBySuperadmin(
+  userId: string,
+  active: boolean
+): Promise<{ success: boolean; error?: string }> {
+  const auth = await assertSuperadmin()
+  if (!auth.authorized) {
+    return { success: false, error: auth.error || 'Acceso denegado' }
+  }
+
+  if (!userId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId)) {
+    return { success: false, error: 'ID de usuario inválido.' }
+  }
+
+  try {
+    const supabase = await createServiceClient()
+    const { error } = await supabase.auth.admin.updateUserById(userId, {
+      ban_duration: active ? 'none' : '876000h',
+    })
+
+    if (error) {
+      return { success: false, error: error.message }
+    }
+
+    revalidatePath('/superadmin')
+    return { success: true }
+  } catch (err) {
+    console.error('[toggleUserStatusBySuperadmin] Exception:', err)
+    return { success: false, error: 'No se pudo actualizar el estado del usuario.' }
   }
 }
 

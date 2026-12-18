@@ -207,11 +207,12 @@ export async function updateRecurringSlotStatus(
       .eq('id', slotId)
       .eq('tenant_id', targetTenantId)
 
-    if (error) {
-      // Fallback audit_log
+    if (error && targetTenantId) {
+      // Fallback audit_log estrictamente aislado por tenant_id
       const { data } = await serviceClient
         .from('audit_log')
         .select('id, new_data')
+        .eq('tenant_id', targetTenantId)
         .eq('action', 'RECURRING_SLOT')
         .eq('record_id', slotId)
         .limit(1)
@@ -224,6 +225,7 @@ export async function updateRecurringSlotStatus(
           .from('audit_log')
           .update({ new_data: existing })
           .eq('id', data[0].id)
+          .eq('tenant_id', targetTenantId)
       }
     }
 
@@ -451,12 +453,15 @@ export async function deleteRecurringSlot(
       }
     }
 
-    // 4. Eliminar de audit_log si existía allí
-    await serviceClient
-      .from('audit_log')
-      .delete()
-      .eq('action', 'RECURRING_SLOT')
-      .eq('record_id', slotId)
+    // 4. Eliminar de audit_log si existía allí (con aislamiento estricto por tenant_id)
+    if (targetTenantId) {
+      await serviceClient
+        .from('audit_log')
+        .delete()
+        .eq('tenant_id', targetTenantId)
+        .eq('action', 'RECURRING_SLOT')
+        .eq('record_id', slotId)
+    }
 
     await invalidateRecurringSlotsCache(targetTenantId)
     revalidatePath('/dashboard/fijos')

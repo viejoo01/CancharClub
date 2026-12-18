@@ -13,55 +13,11 @@ import { executeTenantAutoDebit, ensureTenantCurrentInvoiceAndAutoDebit } from '
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
 
-interface TenantLayoutSnapshot {
-  userRole: string
-  userName: string
-  tenantId: string | null
-  tenantName: string
-  tenantSlug: string
-  mpConnected: boolean
-  tenantCreatedAt: string | null
-  isActive: boolean
-  subscriptionStatus: TenantSubscriptionStatus
-  planId: SaaSPlanId
-  initialCourtsCount: number
-  initialSports: string[]
-  highestPriceArs: number
-  hasPriceConfigured: boolean
-  hasCard: boolean
-  trialEndsAt: string | null
-  trialForfeited: boolean
-  cancellationEffectiveDate: string | null
-  unpaidInvoiceDueDate?: string | null
-  unpaidInvoiceId?: string | null
-  unpaidInvoiceAmount?: number | null
-}
-
-const tenantLayoutCache = new Map<string, { snapshot: TenantLayoutSnapshot; expiresAt: number }>()
 const autoDebitThrottleMap = new Map<string, number>()
 
-export function invalidateTenantLayoutCache(key?: string) {
-  if (key) {
-    tenantLayoutCache.delete(key)
-    tenantLayoutCache.delete(`sa_${key}`)
-  } else {
-    tenantLayoutCache.clear()
-  }
-}
-
-export function getCachedTenantLayout(userId: string): TenantLayoutSnapshot | null {
-  const cached = tenantLayoutCache.get(userId)
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.snapshot
-  }
-  return null
-}
-
-function setCachedTenantLayout(userId: string, snapshot: TenantLayoutSnapshot) {
-  tenantLayoutCache.set(userId, {
-    snapshot,
-    expiresAt: Date.now() + 300000, // 5 minutos de caché ultrarrápida
-  })
+export function invalidateTenantLayoutCache(_key?: string) {
+  void _key
+  // Caché global de layout deshabilitado por seguridad multi-tenant (los cambios de rol o baja aplican de inmediato)
 }
 
 function shouldThrottleAutoDebit(tenantId: string): boolean {
@@ -92,23 +48,16 @@ export default async function DashboardLayout({
   const isSuperadminHMAC = Boolean(saSession && saSecret && verifySuperadminSessionToken(saSession, saSecret))
   
   let isSuperadminUser = Boolean(process.env.SUPERADMIN_USER_ID && user?.id === process.env.SUPERADMIN_USER_ID)
-  const cachedUserSnap = user ? getCachedTenantLayout(user.id) : null
 
   if (!isSuperadminUser && user) {
-    if (cachedUserSnap) {
-      if (cachedUserSnap.userRole === 'SUPERADMIN') {
-        isSuperadminUser = true
-      }
-    } else {
-      const serviceClientCheck = await createServiceClient()
-      const { data: userProfile } = await serviceClientCheck
-        .from('profiles')
-        .select('role')
-        .eq('id', user.id)
-        .maybeSingle()
-      if (userProfile?.role === 'SUPERADMIN') {
-        isSuperadminUser = true
-      }
+    const serviceClientCheck = await createServiceClient()
+    const { data: userProfile } = await serviceClientCheck
+      .from('profiles')
+      .select('role')
+      .eq('id', user.id)
+      .maybeSingle()
+    if (userProfile?.role === 'SUPERADMIN') {
+      isSuperadminUser = true
     }
   }
 
@@ -235,33 +184,9 @@ export default async function DashboardLayout({
   if (isSuperadmin) {
     userRole = 'SUPERADMIN'
     userName = (isDevEnv ? cookieStore.get('demo_user_name')?.value : undefined) || 'Superadmin Plataforma'
-    const requestedTenantId = cookieStore.get('canchar_tenant_id')?.value || cookieStore.get('demo_tenant_id')?.value
-    const saCacheKey = requestedTenantId ? `sa_${requestedTenantId}` : 'sa_default'
-    const snap = getCachedTenantLayout(saCacheKey)
+    const requestedTenantId = cookieStore.get('canchar_tenant_id')?.value || (isDevEnv ? cookieStore.get('demo_tenant_id')?.value : undefined)
 
-    if (snap) {
-      userRole = snap.userRole
-      userName = snap.userName
-      tenantId = snap.tenantId
-      tenantName = snap.tenantName
-      tenantSlug = snap.tenantSlug
-      mpConnected = snap.mpConnected
-      tenantCreatedAt = snap.tenantCreatedAt
-      isActive = snap.isActive
-      subscriptionStatus = snap.subscriptionStatus
-      planId = snap.planId
-      initialCourtsCount = snap.initialCourtsCount
-      initialSports = snap.initialSports
-      highestPriceArs = snap.highestPriceArs
-      hasPriceConfigured = snap.hasPriceConfigured
-      hasCard = snap.hasCard
-      trialEndsAt = snap.trialEndsAt
-      trialForfeited = snap.trialForfeited
-      cancellationEffectiveDate = snap.cancellationEffectiveDate
-      unpaidInvoiceDueDate = snap.unpaidInvoiceDueDate || null
-      unpaidInvoiceId = snap.unpaidInvoiceId || null
-      unpaidInvoiceAmount = snap.unpaidInvoiceAmount || null
-    } else if (requestedTenantId) {
+    if (requestedTenantId) {
       const [tenantRes, courtsRes, subRes, priceRulesRes, unpaidInvRes] = await Promise.all([
         serviceClient
           .from('tenants')
@@ -358,30 +283,6 @@ export default async function DashboardLayout({
           console.warn('[Dashboard Layout Background] Error asegurando factura y cobro automático:', ensureErr)
         })
       }
-
-      setCachedTenantLayout(saCacheKey, {
-        userRole,
-        userName,
-        tenantId,
-        tenantName,
-        tenantSlug,
-        mpConnected,
-        tenantCreatedAt,
-        isActive,
-        subscriptionStatus,
-        planId: planId || 'MEDIANO_2',
-        initialCourtsCount,
-        initialSports,
-        highestPriceArs,
-        hasPriceConfigured,
-        hasCard,
-        trialEndsAt,
-        trialForfeited,
-        cancellationEffectiveDate,
-        unpaidInvoiceDueDate,
-        unpaidInvoiceId,
-        unpaidInvoiceAmount,
-      })
     }
     if (isDevEnv) {
       const simulatedPlan = cookieStore.get('demo_plan_id')?.value as SaaSPlanId | undefined
@@ -390,51 +291,29 @@ export default async function DashboardLayout({
       }
     }
   } else if (user) {
-    const snap = cachedUserSnap || getCachedTenantLayout(user.id)
-    if (snap) {
-      if (snap.userRole === 'CUSTOMER') {
-        redirect('/mis-reservas')
-      }
-      userRole = snap.userRole
-      userName = snap.userName
-      tenantId = snap.tenantId
-      tenantName = snap.tenantName
-      tenantSlug = snap.tenantSlug
-      mpConnected = snap.mpConnected
-      tenantCreatedAt = snap.tenantCreatedAt
-      isActive = snap.isActive
-      subscriptionStatus = snap.subscriptionStatus
-      planId = snap.planId
-      initialCourtsCount = snap.initialCourtsCount
-      initialSports = snap.initialSports
-      highestPriceArs = snap.highestPriceArs
-      hasPriceConfigured = snap.hasPriceConfigured
-      hasCard = snap.hasCard
-      trialEndsAt = snap.trialEndsAt
-      trialForfeited = snap.trialForfeited
-      cancellationEffectiveDate = snap.cancellationEffectiveDate
-      unpaidInvoiceDueDate = snap.unpaidInvoiceDueDate || null
-      unpaidInvoiceId = snap.unpaidInvoiceId || null
-      unpaidInvoiceAmount = snap.unpaidInvoiceAmount || null
-    } else {
       const { data: profile } = await serviceClient
         .from('profiles')
         .select('role, full_name, tenant_id')
         .eq('id', user.id)
         .maybeSingle()
 
-      if (!profile || !profile.tenant_id) {
+      const ALLOWED_LAYOUT_ROLES = new Set(['TENANT_ADMIN', 'TENANT_STAFF', 'SUPERADMIN'])
+      if (!profile || !profile.role || !ALLOWED_LAYOUT_ROLES.has(profile.role)) {
+        if (profile?.role === 'CUSTOMER') {
+          redirect('/mis-reservas')
+        }
+        await supabase.auth.signOut()
+        redirect('/auth/login?error=unauthorized')
+      }
+
+      if (!profile.tenant_id) {
         console.warn('[SEGURIDAD] Acceso sin club: ' + user.email)
         await supabase.auth.signOut()
         redirect('/auth/login?error=no_club_assigned')
       }
 
-      if (profile.role === 'CUSTOMER') {
-        redirect('/mis-reservas')
-      }
-
-      userRole = profile.role || 'TENANT_ADMIN'
-      userName = profile.full_name || user.email?.split('@')[0] || 'Dueno del Club'
+      userRole = profile.role
+      userName = profile.full_name || user.email?.split('@')[0] || 'Dueño del Club'
 
       const [tenantResult, courtsResult, subResult, priceRulesResult, unpaidInvoiceResult] = await Promise.all([
         serviceClient
@@ -494,6 +373,16 @@ export default async function DashboardLayout({
       parseTenantMeta(t.description || null)
       if (typeof t.is_active === 'boolean') isActive = t.is_active
       if (t.subscription_status) subscriptionStatus = t.subscription_status
+
+      if (t.is_active === false) {
+        if (t.subscription_status === 'PAYMENT_PENDING') {
+          if (!currentPath.startsWith('/onboarding/tarjeta')) {
+            redirect('/onboarding/tarjeta')
+          }
+        } else if (!isExemptRoute && !currentPath.startsWith('/billing/suspended')) {
+          redirect('/billing/suspended')
+        }
+      }
       planId = resolvePlanId(t.plan_id, t.base_slots_plan, t.description, initialCourtsCount)
 
       // Auto-reparar la base de datos si el plan registrado era inferior
@@ -545,31 +434,6 @@ export default async function DashboardLayout({
           console.warn('[Dashboard Layout Background] Error asegurando factura y cobro automático:', ensureErr)
         })
       }
-
-      setCachedTenantLayout(user.id, {
-        userRole,
-        userName,
-        tenantId,
-        tenantName,
-        tenantSlug,
-        mpConnected,
-        tenantCreatedAt,
-        isActive,
-        subscriptionStatus,
-        planId: planId || 'MEDIANO_2',
-        initialCourtsCount,
-        initialSports,
-        highestPriceArs,
-        hasPriceConfigured,
-        hasCard,
-        trialEndsAt,
-        trialForfeited,
-        cancellationEffectiveDate,
-        unpaidInvoiceDueDate,
-        unpaidInvoiceId,
-        unpaidInvoiceAmount,
-      })
-    }
   }
 
   if (!planId) {
@@ -604,8 +468,8 @@ export default async function DashboardLayout({
     redirect('/onboarding/tarjeta')
   }
 
-  if (subscriptionStatus !== 'PAUSED' && subscriptionStatus !== 'LOCKED') {
-    isActive = true
+  if (subscriptionStatus === 'PAUSED' || subscriptionStatus === 'LOCKED') {
+    isActive = false
   }
 
   const effectiveSlotPrice = hasPriceConfigured ? highestPriceArs : 30000

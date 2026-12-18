@@ -26,7 +26,7 @@ import { getArgentinaTimeStr, getArgentinaTodayIso, parseArgentinaDate, cleanNot
 import { getVenueBookings } from '@/config/venues-data'
 import { getMaxCourtsAllowedForPlan, COURT_LIMIT_EXCEEDED_MESSAGE, type SaaSPlanId } from '@/config/saas-plans'
 import { syncPreapprovalAmountIfNeeded } from '@/lib/billing/saas-billing-internal.server'
-import { advanceWaitlistCascade } from '@/actions/waitlist.actions'
+import { advanceWaitlistCascade } from '@/lib/waitlist-internal.server'
 import type { ClubExtraItem } from '@/lib/aerial-map-utils'
 
 // ─── NORMALIZADORES DE ENUMS POSTGRESQL ───────────────────────────────────────
@@ -1123,6 +1123,19 @@ export async function updatePriceRule(payload: {
   }
   if (payload.court_id !== undefined) {
     if (payload.court_id && !payload.court_id.startsWith('sport:')) {
+      const { data: courtRow } = await supabase
+        .from('courts')
+        .select('id')
+        .eq('id', payload.court_id)
+        .eq('tenant_id', effectiveTenantId)
+        .maybeSingle()
+
+      if (!courtRow) {
+        return {
+          success: false,
+          error: 'La cancha seleccionada no pertenece a este club.',
+        }
+      }
       updateData.court_id = payload.court_id
     }
   }

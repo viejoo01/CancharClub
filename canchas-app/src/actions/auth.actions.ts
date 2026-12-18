@@ -8,8 +8,11 @@ import type { User, Session, AuthError } from '@supabase/supabase-js'
 import { type SaaSPlanId, getPlanByCourtsCount } from '@/config/saas-plans'
 import { formatClubEmail } from '@/lib/utils'
 import { sendSuperadminAlert } from '@/lib/superadmin-notifications'
+import { recordClubNotification } from '@/lib/notifications/club-notifications.server'
 import { validatePasswordStrength, clearUserProfileServerCache } from '@/lib/auth-security'
-import { checkAuthRateLimit, getClientIpFromHeaders } from '@/lib/rate-limiter'
+import { checkAuthRateLimit, checkRateLimit, getClientIpFromHeaders } from '@/lib/rate-limiter'
+
+const ALLOWED_CLUB_LOGIN_ROLES = new Set(['TENANT_ADMIN', 'TENANT_STAFF', 'SUPERADMIN'])
 
 const STALE_AUTH_COOKIES = [
   'sa_session',
@@ -140,6 +143,19 @@ export async function loginWithEmail(formData: FormData) {
     if (friendlyError.toLowerCase().includes('invalid login credentials')) {
       friendlyError = 'Email o contraseña incorrectos. Verificá que no haya errores de tipeo.'
     }
+    sendSuperadminAlert({
+      event: 'ACCESS_DENIED',
+      title: 'Intento de Inicio de Sesión Rechazado',
+      clubName: 'Acceso Externo',
+      actorEmail: cleanEmail || null,
+      ipAddress: clientIp,
+      details: {
+        Email: cleanEmail || 'No especificado',
+        Motivo: friendlyError,
+        IP: clientIp,
+      },
+      priority: 'HIGH',
+    }).catch(() => {})
     return { success: false, error: friendlyError }
   }
 
@@ -158,8 +174,10 @@ export async function loginWithEmail(formData: FormData) {
     Boolean(process.env.SUPERADMIN_USER_ID && data.user.id === process.env.SUPERADMIN_USER_ID)
 
   if (isSuperadmin) {
-    cookieStore.set('demo_user_role', 'SUPERADMIN', { path: '/', maxAge: 86400 })
-    cookieStore.set('demo_user_name', profile?.full_name || 'Superadmin Plataforma', { path: '/', maxAge: 86400 })
+    if (process.env.NODE_ENV !== 'production') {
+      cookieStore.set('demo_user_role', 'SUPERADMIN', { path: '/', maxAge: 86400 })
+      cookieStore.set('demo_user_name', profile?.full_name || 'Superadmin Plataforma', { path: '/', maxAge: 86400 })
+    }
     
     // Generar sa_session firmado para acceso directo al panel /superadmin
     const saSecret = process.env.SUPERADMIN_SESSION_SECRET
@@ -176,7 +194,49 @@ export async function loginWithEmail(formData: FormData) {
       })
     }
 
+    sendSuperadminAlert({
+      event: 'CLUB_LOGIN',
+      title: 'Ingreso de Superadmin al Panel Central',
+      clubName: 'Plataforma Central',
+      actorUserId: data.user.id,
+      actorEmail: data.user.email || cleanEmail,
+      ipAddress: clientIp,
+      details: {
+        Usuario: profile?.full_name || 'Superadmin',
+        Email: data.user.email || cleanEmail,
+        Rol: 'SUPERADMIN',
+        IP: clientIp,
+      },
+      priority: 'NORMAL',
+    }).catch(() => {})
+
     redirect('/superadmin')
+  }
+
+  // Lista blanca estricta de roles permitidos para el panel de clubes
+  if (!profile?.role || !ALLOWED_CLUB_LOGIN_ROLES.has(profile.role)) {
+    await supabase.auth.signOut()
+    STALE_AUTH_COOKIES.forEach(c => cookieStore.delete(c))
+    sendSuperadminAlert({
+      event: 'ACCESS_DENIED',
+      title: 'Intento de Acceso con Rol No Autorizado',
+      clubName: 'Sin club autorizado',
+      tenantId: profile?.tenant_id || null,
+      actorUserId: data.user.id,
+      actorEmail: data.user.email || cleanEmail,
+      ipAddress: clientIp,
+      details: {
+        Email: data.user.email || cleanEmail,
+        RolDetectado: profile?.role || 'SIN_ROL',
+        Motivo: 'Rol no habilitado para operar clubes',
+        IP: clientIp,
+      },
+      priority: 'HIGH',
+    }).catch(() => {})
+    return {
+      success: false,
+      error: 'Tu cuenta no tiene permisos de administrador o encargado de club.',
+    }
   }
 
   // SEGURIDAD CRÍTICA MULTI-TENANT:
@@ -184,6 +244,20 @@ export async function loginWithEmail(formData: FormData) {
   if (!profile?.tenant_id) {
     await supabase.auth.signOut()
     STALE_AUTH_COOKIES.forEach(c => cookieStore.delete(c))
+    sendSuperadminAlert({
+      event: 'ACCESS_DENIED',
+      title: 'Intento de Acceso sin Club Asignado',
+      clubName: 'Sin club asignado',
+      actorUserId: data.user.id,
+      actorEmail: data.user.email || cleanEmail,
+      ipAddress: clientIp,
+      details: {
+        Email: data.user.email || cleanEmail,
+        Motivo: 'Usuario sin tenant_id en profiles',
+        IP: clientIp,
+      },
+      priority: 'HIGH',
+    }).catch(() => {})
     return {
       success: false,
       error: 'Esta cuenta no tiene ningún club asignado. Contactá a soporte.',
@@ -200,9 +274,50 @@ export async function loginWithEmail(formData: FormData) {
   if (!t) {
     await supabase.auth.signOut()
     STALE_AUTH_COOKIES.forEach(c => cookieStore.delete(c))
+    sendSuperadminAlert({
+      event: 'ACCESS_DENIED',
+      title: 'Intento de Acceso a Club Inexistente',
+      clubName: profile.tenant_id,
+      tenantId: profile.tenant_id,
+      actorUserId: data.user.id,
+      actorEmail: data.user.email || cleanEmail,
+      ipAddress: clientIp,
+      details: {
+        Email: data.user.email || cleanEmail,
+        Motivo: 'El tenant asignado no existe o fue dado de baja',
+        IP: clientIp,
+      },
+      priority: 'HIGH',
+    }).catch(() => {})
     return {
       success: false,
       error: 'El club asignado a esta cuenta no existe o fue dado de baja.',
+    }
+  }
+
+  if (t.is_active === false && t.subscription_status === 'LOCKED') {
+    await supabase.auth.signOut()
+    STALE_AUTH_COOKIES.forEach(c => cookieStore.delete(c))
+    sendSuperadminAlert({
+      event: 'ACCESS_DENIED',
+      title: 'Intento de Ingreso a Club Bloqueado/Inactivo',
+      clubName: t.name,
+      clubSlug: t.slug,
+      tenantId: t.id,
+      actorUserId: data.user.id,
+      actorEmail: data.user.email || cleanEmail,
+      ipAddress: clientIp,
+      details: {
+        Email: data.user.email || cleanEmail,
+        Estado: t.subscription_status || 'LOCKED',
+        Motivo: 'Club bloqueado o inactivo',
+        IP: clientIp,
+      },
+      priority: 'HIGH',
+    }).catch(() => {})
+    return {
+      success: false,
+      error: 'El club se encuentra suspendido o desactivado. Regularizá tu suscripción o contactá a soporte.',
     }
   }
 
@@ -244,59 +359,96 @@ export async function loginWithEmail(formData: FormData) {
   const uiCookieOpts = { path: '/', maxAge: 86400, secure: isProd, sameSite: 'lax' as const, httpOnly: false }
 
   cookieStore.set('canchar_tenant_id', profile.tenant_id, tenantCookieOpts)
-  cookieStore.set('demo_tenant_id', profile.tenant_id, tenantCookieOpts)
-  if (t?.name) cookieStore.set('demo_tenant_name', t.name, uiCookieOpts)
-  if (t?.slug) cookieStore.set('demo_tenant_slug', t.slug, uiCookieOpts)
-  if (t?.subscription_status) cookieStore.set('demo_subscription_status', t.subscription_status, uiCookieOpts)
 
-  const isActuallyActive = t?.is_active === true
-  cookieStore.set('demo_is_active', isActuallyActive ? 'true' : 'false', uiCookieOpts)
-  cookieStore.set('demo_user_role', profile.role || 'TENANT_ADMIN', uiCookieOpts)
-  cookieStore.set('demo_user_name', profile.full_name || 'Admin de Club', uiCookieOpts)
+  if (!isProd) {
+    cookieStore.set('demo_tenant_id', profile.tenant_id, tenantCookieOpts)
+    if (t?.name) cookieStore.set('demo_tenant_name', t.name, uiCookieOpts)
+    if (t?.slug) cookieStore.set('demo_tenant_slug', t.slug, uiCookieOpts)
+    if (t?.subscription_status) cookieStore.set('demo_subscription_status', t.subscription_status, uiCookieOpts)
 
-  // Consultar canchas activas para resolver el plan exacto sin degradación
-  const { data: userCourts } = await serviceClient
-    .from('courts')
-    .select('id')
-    .eq('tenant_id', profile.tenant_id)
-    .eq('is_active', true)
-  const courtsLen = userCourts?.length || 0
+    const isActuallyActive = t?.is_active === true
+    cookieStore.set('demo_is_active', isActuallyActive ? 'true' : 'false', uiCookieOpts)
+    cookieStore.set('demo_user_role', profile.role, uiCookieOpts)
+    cookieStore.set('demo_user_name', profile.full_name || 'Admin de Club', uiCookieOpts)
 
-  let resolvedLoginPlan: SaaSPlanId = 'MEDIANO_2'
-  if (t?.plan_id && ['CHICO_1', 'MEDIANO_2', 'CONSOLIDADO_3_4', 'GRANDE_5_PLUS'].includes(t.plan_id)) {
-    resolvedLoginPlan = t.plan_id as SaaSPlanId
-  } else if (t?.base_slots_plan) {
-    resolvedLoginPlan = t.base_slots_plan === 1 ? 'CHICO_1' : t.base_slots_plan === 2 ? 'MEDIANO_2' : t.base_slots_plan <= 4 ? 'CONSOLIDADO_3_4' : 'GRANDE_5_PLUS'
-  }
-  if (courtsLen > 0) {
-    const fromCourts = getPlanByCourtsCount(courtsLen).id
-    const PLAN_RANKS: Record<SaaSPlanId, number> = { CHICO_1: 1, MEDIANO_2: 2, CONSOLIDADO_3_4: 3, GRANDE_5_PLUS: 4 }
-    if (PLAN_RANKS[fromCourts] > PLAN_RANKS[resolvedLoginPlan]) {
-      resolvedLoginPlan = fromCourts
+    // Consultar canchas activas para resolver el plan exacto sin degradación
+    const { data: userCourts } = await serviceClient
+      .from('courts')
+      .select('id')
+      .eq('tenant_id', profile.tenant_id)
+      .eq('is_active', true)
+    const courtsLen = userCourts?.length || 0
+
+    let resolvedLoginPlan: SaaSPlanId = 'MEDIANO_2'
+    if (t?.plan_id && ['CHICO_1', 'MEDIANO_2', 'CONSOLIDADO_3_4', 'GRANDE_5_PLUS'].includes(t.plan_id)) {
+      resolvedLoginPlan = t.plan_id as SaaSPlanId
+    } else if (t?.base_slots_plan) {
+      resolvedLoginPlan = t.base_slots_plan === 1 ? 'CHICO_1' : t.base_slots_plan === 2 ? 'MEDIANO_2' : t.base_slots_plan <= 4 ? 'CONSOLIDADO_3_4' : 'GRANDE_5_PLUS'
+    }
+    if (courtsLen > 0) {
+      const fromCourts = getPlanByCourtsCount(courtsLen).id
+      const PLAN_RANKS: Record<SaaSPlanId, number> = { CHICO_1: 1, MEDIANO_2: 2, CONSOLIDADO_3_4: 3, GRANDE_5_PLUS: 4 }
+      if (PLAN_RANKS[fromCourts] > PLAN_RANKS[resolvedLoginPlan]) {
+        resolvedLoginPlan = fromCourts
+      }
+    }
+    cookieStore.set('demo_plan_id', resolvedLoginPlan, uiCookieOpts)
+
+    if (hasCard) {
+      cookieStore.set('demo_has_card', 'true', uiCookieOpts)
+      cookieStore.delete('new_club_pending_activation')
+      if (cardLast4) cookieStore.set('demo_card_last4', cardLast4, uiCookieOpts)
+      if (cardBrand) cookieStore.set('demo_card_brand', cardBrand, uiCookieOpts)
+    } else {
+      cookieStore.delete('demo_has_card')
+      cookieStore.delete('demo_card_last4')
+      cookieStore.delete('demo_card_brand')
+      cookieStore.delete('demo_card_holder')
+      cookieStore.set('new_club_pending_activation', 'true', uiCookieOpts)
+    }
+
+    if (profile.role === 'TENANT_STAFF') {
+      cookieStore.set('demo_user_role', 'TENANT_STAFF', uiCookieOpts)
+      cookieStore.set('demo_user_name', profile.full_name || 'Encargado (Mostrador)', uiCookieOpts)
+    } else {
+      cookieStore.set('demo_user_role', 'TENANT_ADMIN', uiCookieOpts)
+      cookieStore.set('demo_user_name', profile.full_name || 'Dueño del Club', uiCookieOpts)
     }
   }
-  cookieStore.set('demo_plan_id', resolvedLoginPlan, uiCookieOpts)
 
-  if (hasCard) {
-    cookieStore.set('demo_has_card', 'true', uiCookieOpts)
-    cookieStore.delete('new_club_pending_activation')
-    if (cardLast4) cookieStore.set('demo_card_last4', cardLast4, uiCookieOpts)
-    if (cardBrand) cookieStore.set('demo_card_brand', cardBrand, uiCookieOpts)
-  } else {
-    cookieStore.delete('demo_has_card')
-    cookieStore.delete('demo_card_last4')
-    cookieStore.delete('demo_card_brand')
-    cookieStore.delete('demo_card_holder')
-    cookieStore.set('new_club_pending_activation', 'true', uiCookieOpts)
-  }
+  // Registrar notificación persistente de inicio de sesión tanto en Superadmin como en el Club
+  const actorEmail = data.user.email || cleanEmail
+  const actorName = profile.full_name || actorEmail.split('@')[0] || 'Operador'
+  sendSuperadminAlert({
+    event: 'CLUB_LOGIN',
+    title: 'Ingreso al Panel del Club',
+    clubName: t.name,
+    clubSlug: t.slug,
+    tenantId: t.id,
+    actorUserId: data.user.id,
+    actorEmail,
+    ipAddress: clientIp,
+    details: {
+      Usuario: actorName,
+      Email: actorEmail,
+      Rol: profile.role,
+      IP: clientIp,
+    },
+    priority: 'NORMAL',
+  }).catch(() => {})
 
-  if (profile?.role === 'TENANT_STAFF') {
-    cookieStore.set('demo_user_role', 'TENANT_STAFF', uiCookieOpts)
-    cookieStore.set('demo_user_name', profile.full_name || 'Encargado (Mostrador)', uiCookieOpts)
-  } else {
-    cookieStore.set('demo_user_role', 'TENANT_ADMIN', uiCookieOpts)
-    cookieStore.set('demo_user_name', profile?.full_name || 'Dueño del Club', uiCookieOpts)
-  }
+  recordClubNotification({
+    tenantId: t.id,
+    type: 'CLUB_LOGIN',
+    category: 'SYSTEM',
+    title: 'Nuevo inicio de sesión en el club',
+    message: `${actorName} (${profile.role}) ingresó al panel administrativo del club.`,
+    metadata: {
+      email: actorEmail,
+      role: profile.role,
+      ip: clientIp,
+    },
+  }).catch(() => {})
 
   let isTrialActive = false
   if (t?.description) {
@@ -324,6 +476,15 @@ export async function loginWithEmail(formData: FormData) {
 }
 
 export async function registerClub(formData: FormData) {
+  const clientIp = await getClientIpFromHeaders()
+  const rl = await checkRateLimit(`register_club:${clientIp}`, 5, 3600)
+  if (!rl.success) {
+    return {
+      success: false,
+      error: 'Demasiados intentos de registro desde tu conexión. Aguardá unos minutos antes de reintentar.',
+    }
+  }
+
   const clubName = (formData.get('clubName') as string)?.trim()
   const rawEmail = (formData.get('email') as string)?.trim()
   const password = formData.get('password') as string
@@ -514,6 +675,10 @@ export async function registerClub(formData: FormData) {
     title: '¡Nuevo Club Registrado!',
     clubName,
     clubSlug: tenant.slug,
+    tenantId: tenant.id,
+    actorUserId: userId,
+    actorEmail: email,
+    ipAddress: clientIp,
     details: {
       'Email': email,
       'Teléfono': phone || 'No informado',
@@ -521,6 +686,7 @@ export async function registerClub(formData: FormData) {
       'Plan': planId,
       'Canchas base': baseSlots,
       'Prueba': '15 días gratis bonificados',
+      'IP': clientIp,
     },
     priority: 'HIGH',
   }).catch(() => {})
@@ -606,28 +772,30 @@ export async function registerClub(formData: FormData) {
     password,
   })
 
-  // 6. Configurar cookies de sesión exigiendo vinculación de tarjeta
+  // 6. Configurar cookies de sesión
   const cookieStore = await cookies()
   const isProd = process.env.NODE_ENV === 'production'
   const secureTenantOpts = { path: '/', maxAge: 86400, secure: isProd, sameSite: 'lax' as const, httpOnly: true }
   const uiCookieOpts = { path: '/', maxAge: 86400, secure: isProd, sameSite: 'lax' as const, httpOnly: false }
 
   cookieStore.set('canchar_tenant_id', tenant.id, secureTenantOpts)
-  cookieStore.set('demo_tenant_id', tenant.id, secureTenantOpts)
-  cookieStore.set('demo_user_role', 'TENANT_ADMIN', uiCookieOpts)
-  cookieStore.set('demo_user_name', clubName, uiCookieOpts)
-  cookieStore.set('demo_tenant_name', clubName, uiCookieOpts)
-  cookieStore.set('demo_tenant_slug', tenant.slug, uiCookieOpts)
-  cookieStore.set('demo_subscription_status', 'TRIAL', uiCookieOpts)
-  cookieStore.set('demo_is_active', 'true', uiCookieOpts)
-  cookieStore.set('demo_plan_id', planId, uiCookieOpts)
-  cookieStore.set('demo_trial_ends_at', trialEndsAt, uiCookieOpts)
-  cookieStore.delete('new_club_pending_activation')
-  cookieStore.delete('demo_terms_accepted_at')
-  cookieStore.delete('demo_has_card')
-  cookieStore.delete('demo_card_last4')
-  cookieStore.delete('demo_card_brand')
-  cookieStore.delete('demo_card_holder')
+  if (!isProd) {
+    cookieStore.set('demo_tenant_id', tenant.id, secureTenantOpts)
+    cookieStore.set('demo_user_role', 'TENANT_ADMIN', uiCookieOpts)
+    cookieStore.set('demo_user_name', clubName, uiCookieOpts)
+    cookieStore.set('demo_tenant_name', clubName, uiCookieOpts)
+    cookieStore.set('demo_tenant_slug', tenant.slug, uiCookieOpts)
+    cookieStore.set('demo_subscription_status', 'TRIAL', uiCookieOpts)
+    cookieStore.set('demo_is_active', 'true', uiCookieOpts)
+    cookieStore.set('demo_plan_id', planId, uiCookieOpts)
+    cookieStore.set('demo_trial_ends_at', trialEndsAt, uiCookieOpts)
+    cookieStore.delete('new_club_pending_activation')
+    cookieStore.delete('demo_terms_accepted_at')
+    cookieStore.delete('demo_has_card')
+    cookieStore.delete('demo_card_last4')
+    cookieStore.delete('demo_card_brand')
+    cookieStore.delete('demo_card_holder')
+  }
 
   // Redirigir al paso de vinculación de tarjeta donde se destaca la prueba gratis y se permite ingresar directo al panel
   redirect('/onboarding/tarjeta')

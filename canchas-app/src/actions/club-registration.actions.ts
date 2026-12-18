@@ -10,6 +10,7 @@ import { createServiceClient } from '@/lib/supabase/server'
 import { validatePasswordStrength } from '@/lib/auth-security'
 import { formatClubEmail } from '@/lib/utils'
 import { sendSuperadminAlert } from '@/lib/superadmin-notifications'
+import { checkRateLimit, getClientIpFromHeaders } from '@/lib/rate-limiter'
 import { SAAS_PLANS, getPlanCapArs, type SaaSPlanId } from '@/config/saas-plans'
 import type { SportType, CourtSurface } from '@/types/database'
 
@@ -121,6 +122,15 @@ export async function registerClubStrictAction(
   rawInput: RegisterClubInput | FormData
 ): Promise<RegisterClubActionResult> {
   try {
+    const clientIp = await getClientIpFromHeaders()
+    const rl = await checkRateLimit(`register_club_strict:${clientIp}`, 5, 3600)
+    if (!rl.success) {
+      return {
+        success: false,
+        error: 'Demasiados intentos de registro desde tu conexión. Aguardá unos minutos antes de reintentar.',
+      }
+    }
+
     // 1. Normalización de entrada si proviene de FormData
     const inputObject = rawInput instanceof FormData ? normalizeFormData(rawInput) : rawInput
 
@@ -382,6 +392,10 @@ export async function registerClubStrictAction(
       title: '¡Nuevo Club Registrado con Validación Estricta!',
       clubName: tenant.name,
       clubSlug: tenant.slug,
+      tenantId: tenant.id,
+      actorUserId: userId,
+      actorEmail: tenant.email,
+      ipAddress: clientIp,
       details: {
         Email: tenant.email,
         Teléfono: tenant.phone_whatsapp || 'No informado',
@@ -390,6 +404,7 @@ export async function registerClubStrictAction(
         'Canchas Iniciales': seededCourts,
         Prueba: '15 días gratis bonificados',
         'Vencimiento Prueba': trialEndsAt,
+        IP: clientIp,
       },
       priority: 'HIGH',
     }).catch(() => {})

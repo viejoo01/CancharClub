@@ -6,6 +6,7 @@ import { createClient } from '@/lib/supabase/server'
 import { getCalendarBookings, getClubSchedule, getClubPriceRules } from '@/actions/club.actions'
 import { resolveEffectiveTenantId } from '@/lib/auth-security'
 import { getArgentinaTodayIso } from '@/lib/utils'
+import { parseAerialComplexLayout, type AerialComplexLayout } from '@/lib/aerial-map-utils'
 import { cookies } from 'next/headers'
 
 export const dynamic = 'force-dynamic'
@@ -22,6 +23,7 @@ export interface DashboardPageData {
   bookings: CalendarBooking[]
   schedule?: ClubScheduleConfig
   priceRules: QuickBookingPriceRule[]
+  initialAerialLayout?: AerialComplexLayout | null
 }
 
 interface DbCourtSelectRow {
@@ -42,6 +44,7 @@ interface DbTenantSelectRow {
   bank_alias: string | null
   bank_cbu: string | null
   mp_access_token: string | null
+  description?: string | null
 }
 
 export async function invalidateDashboardPageCache(tenantId?: string) {
@@ -102,7 +105,7 @@ async function loadDashboardInitialData(requestedDate?: string): Promise<Dashboa
     getClubPriceRules(effectiveTenantId),
     supabase
       .from('tenants')
-      .select('name, slug, bank_alias, bank_cbu, mp_access_token')
+      .select('name, slug, bank_alias, bank_cbu, mp_access_token, description')
       .eq('id', effectiveTenantId)
       .maybeSingle(),
   ])
@@ -124,6 +127,15 @@ async function loadDashboardInitialData(requestedDate?: string): Promise<Dashboa
   const tenantSlug = tenant?.slug || 'mi-club'
   const tenantName = tenant?.name || 'Mi Club'
   const hasBankConfigured = Boolean(tenant?.bank_alias || tenant?.bank_cbu || tenant?.mp_access_token)
+  let initialAerialLayout: AerialComplexLayout | null = null
+  if (tenant?.description) {
+    try {
+      const parsedDesc = JSON.parse(tenant.description)
+      initialAerialLayout = parseAerialComplexLayout(parsedDesc?.aerial_layout)
+    } catch {
+      initialAerialLayout = null
+    }
+  }
 
   const pageData: DashboardPageData = {
     tenantId: effectiveTenantId,
@@ -136,6 +148,7 @@ async function loadDashboardInitialData(requestedDate?: string): Promise<Dashboa
     bookings: (bookingsData || []) as unknown as CalendarBooking[],
     schedule: scheduleData || undefined,
     priceRules: (priceRulesData || []) as unknown as QuickBookingPriceRule[],
+    initialAerialLayout,
   }
 
   return pageData
@@ -157,6 +170,7 @@ export default async function DashboardPage(props: {
     activeVenueId,
     schedule,
     priceRules,
+    initialAerialLayout,
   } = data
 
   return (
@@ -177,6 +191,7 @@ export default async function DashboardPage(props: {
           initialVenueId={activeVenueId}
           initialSchedule={schedule}
           priceRules={priceRules}
+          initialAerialLayout={initialAerialLayout}
         />
       </div>
     </div>

@@ -28,8 +28,11 @@ import {
   timeStrToMins,
   minsToTimeStr,
   type AerialCourtInput,
+  type AerialComplexLayout,
 } from '@/lib/aerial-map-utils'
 import { createManualBooking, settleBookingBalance } from '@/actions/booking.actions'
+import { saveClubAerialLayout } from '@/actions/club.actions'
+import { useUserRole } from '@/hooks/use-tenant-id'
 
 interface LiveComplexPanelProps {
   tenantId: string
@@ -43,6 +46,7 @@ interface LiveComplexPanelProps {
   onRefreshBookings: () => void
   onSelectBookingDetails: (booking: CalendarBooking) => void
   onOpenQuickBook: (courtId: string, time: string) => void
+  initialAerialLayout?: AerialComplexLayout | null
 }
 
 export function LiveComplexPanel({
@@ -57,10 +61,13 @@ export function LiveComplexPanel({
   onRefreshBookings,
   onSelectBookingDetails,
   onOpenQuickBook,
+  initialAerialLayout = null,
 }: LiveComplexPanelProps) {
+  const { isOwner } = useUserRole()
   const activeCourts = useMemo(() => courts.filter((c) => c.is_active !== false), [courts])
   const [selectedCourtId, setSelectedCourtId] = useState<string | null>(() => activeCourts[0]?.id || null)
   const [activeTimeFilter, setActiveTimeFilter] = useState<string>('Ahora')
+  const [customLayout, setCustomLayout] = useState<AerialComplexLayout | null>(() => initialAerialLayout ?? null)
   const [walkInLoading, setWalkInLoading] = useState(false)
   const [settlingBookingId, setSettlingBookingId] = useState<string | null>(null)
   const [settleMethodPickId, setSettleMethodPickId] = useState<string | null>(null)
@@ -303,6 +310,28 @@ export function LiveComplexPanel({
     }
   }
 
+  const handleSaveAerialLayout = async (
+    nextLayout: AerialComplexLayout | null
+  ): Promise<{ success: boolean; error?: string }> => {
+    try {
+      const res = await saveClubAerialLayout(tenantId, nextLayout)
+      if (!res.success) {
+        toast.error(res.error || 'No se pudo guardar la vista de las canchas')
+        return { success: false, error: res.error }
+      }
+      setCustomLayout(res.layout ?? null)
+      toast.success(
+        nextLayout
+          ? 'Vista del complejo guardada correctamente'
+          : 'Vista restablecida al orden automático'
+      )
+      return { success: true }
+    } catch {
+      toast.error('Error de conexión al guardar la vista')
+      return { success: false, error: 'Error de conexión al guardar la vista' }
+    }
+  }
+
   const timeScrubberOptions = ['Ahora', '18:00', '19:00', '20:00', '21:00', '22:00', '23:00']
 
   return (
@@ -384,6 +413,9 @@ export function LiveComplexPanel({
             mode="OWNER"
             headline={isToday ? 'Torre de Control — El complejo ahora' : `Estado del complejo (${selectedDate})`}
             subtitle="Tocá cualquier cancha para prender walk-in o cobrar saldo en mostrador."
+            customLayout={customLayout}
+            canEditLayout={isOwner}
+            onSaveLayout={handleSaveAerialLayout}
           />
         </div>
 

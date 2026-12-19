@@ -1,13 +1,28 @@
 'use client'
 
-import { useMemo, useState, useEffect } from 'react'
+import { useMemo, useState, useEffect, useRef } from 'react'
 import Link from 'next/link'
-import { ZoomOut, Lightbulb, Clock, Users, ChevronRight, Sparkles } from 'lucide-react'
+import {
+  ZoomOut,
+  Lightbulb,
+  Clock,
+  Users,
+  ChevronRight,
+  Sparkles,
+  Move,
+  RotateCw,
+  RotateCcw,
+  Check,
+  X,
+  Loader2,
+} from 'lucide-react'
 import {
   computeComplexBlueprint,
   computeZoomTransform,
+  clampCourtPosition,
   type AerialCourtBox,
   type AerialCourtInput,
+  type AerialComplexLayout,
 } from '@/lib/aerial-map-utils'
 
 export interface AerialCourtState {
@@ -33,9 +48,27 @@ interface AerialComplexMapProps {
   headline?: string
   subtitle?: string
   quickPeekSlotHref?: (courtId: string, time: string) => string
+  customLayout?: AerialComplexLayout | null
+  canEditLayout?: boolean
+  onSaveLayout?: (layout: AerialComplexLayout | null) => Promise<{ success: boolean; error?: string }>
 }
 
 function renderCourtGeometry(box: AerialCourtBox, isLit: boolean) {
+  if (box.rotated) {
+    const origW = box.h
+    const origH = box.w
+    const origX = box.cx - origW / 2
+    const origY = box.cy - origH / 2
+    return (
+      <g transform={`rotate(90 ${box.cx} ${box.cy})`}>
+        {renderUnrotatedCourtGeometry({ ...box, x: origX, y: origY, w: origW, h: origH, rotated: false }, isLit)}
+      </g>
+    )
+  }
+  return renderUnrotatedCourtGeometry(box, isLit)
+}
+
+function renderUnrotatedCourtGeometry(box: AerialCourtBox, isLit: boolean) {
   const { x, y, w, h, visualKind } = box
   const strokeOpacity = isLit ? 0.92 : 0.45
 
@@ -264,9 +297,27 @@ export function AerialComplexMap({
   headline,
   subtitle,
   quickPeekSlotHref,
+  customLayout = null,
+  canEditLayout = false,
+  onSaveLayout,
 }: AerialComplexMapProps) {
   const [hoveredCourtId, setHoveredCourtId] = useState<string | null>(null)
   const [isMobileViewport, setIsMobileViewport] = useState(false)
+  const [isEditingLayout, setIsEditingLayout] = useState(false)
+  const [draftLayout, setDraftLayout] = useState<AerialComplexLayout | null>(null)
+  const [activeEditCourtId, setActiveEditCourtId] = useState<string | null>(null)
+  const [draggingCourtId, setDraggingCourtId] = useState<string | null>(null)
+  const [isSavingLayout, setIsSavingLayout] = useState(false)
+
+  const svgRef = useRef<SVGSVGElement | null>(null)
+  const dragStateRef = useRef<{
+    courtId: string
+    pointerId: number
+    offsetX: number
+    offsetY: number
+    w: number
+    h: number
+  } | null>(null)
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -281,27 +332,233 @@ export function AerialComplexMap({
     }
   }, [])
 
-  const blueprint = useMemo(() => computeComplexBlueprint(courts), [courts])
+  const effectiveLayout = isEditingLayout ? draftLayout : customLayout
+
+  const blueprint = useMemo(
+    () => computeComplexBlueprint(courts, effectiveLayout),
+    [courts, effectiveLayout]
+  )
+
+  const canShowEditButton = mode === 'OWNER' && canEditLayout && Boolean(onSaveLayout) && courts.length > 0
+
+  const convertClientToSvgPoint = (clientX: number, clientY: number): { x: number; y: number } => {
+    const svg = svgRef.current
+    if (!svg) return { x: 0, y: 0 }
+    try {
+      const ctm = svg.getScreenCTM()
+      if (ctm) {
+        const pt = svg.createSVGPoint()
+        pt.x = clientX
+        pt.y = clientY
+        const transformed = pt.matrixTransform(ctm.inverse())
+        return { x: transformed.x, y: transformed.y }
+      }
+    } catch {
+      // Fallback via bounding rect
+    }
+    const rect = svg.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 }
+    return {
+      x: ((clientX - rect.left) / rect.width) * blueprint.viewBoxWidth,
+      y: ((clientY - rect.top) / rect.height) * blueprint.viewBoxHeight,
+    }
+  }
+
+  const handleEnterEditMode = () => {
+    const currentBlueprint = computeComplexBlueprint(courts, customLayout)
+    const editW = Math.max(currentBlueprint.viewBoxWidth, 760)
+    const editH = Math.max(currentBlueprint.viewBoxHeight, 480)
+    const draftCourts: AerialComplexLayout['courts'] = {}
+    for (const b of currentBlueprint.boxes) {
+      draftCourts[b.court.id] = {
+        x: b.x,
+        y: b.y,
+        rotated: Boolean(b.rotated),
+      }
+    }
+    onSelectCourt(null)
+    setHoveredCourtId(null)
+    setDraftLayout({
+      viewBoxWidth: editW,
+      viewBoxHeight: editH,
+      courts: draftCourts,
+    })
+    setActiveEditCourtId(currentBlueprint.boxes[0]?.court.id || null)
+    setIsEditingLayout(true)
+  }
+
+  const handleCancelEdit = () => {
+    dragStateRef.current = null
+    setDraggingCourtId(null)
+    setActiveEditCourtId(null)
+    setDraftLayout(null)
+    setIsEditingLayout(false)
+  }
+
+  const handleRotateCourt = (courtId: string) => {
+    const targetBox = blueprint.boxes.find((b) => b.court.id === courtId)
+    if (!targetBox) return
+    const nextRotated = !targetBox.rotated
+    const nextW = targetBox.h
+    const nextH = targetBox.w
+    const centeredX = targetBox.cx - nextW / 2
+    const centeredY = targetBox.cy - nextH / 2
+    const clamped = clampCourtPosition(
+      centeredX,
+      centeredY,
+      nextW,
+      nextH,
+      blueprint.viewBoxWidth,
+      blueprint.viewBoxHeight,
+      8
+    )
+
+    setDraftLayout((prev) => {
+      const baseCourts: AerialComplexLayout['courts'] = prev?.courts ? { ...prev.courts } : {}
+      baseCourts[courtId] = {
+        x: clamped.x,
+        y: clamped.y,
+        rotated: nextRotated,
+      }
+      return {
+        viewBoxWidth: prev?.viewBoxWidth || Math.max(blueprint.viewBoxWidth, 760),
+        viewBoxHeight: prev?.viewBoxHeight || Math.max(blueprint.viewBoxHeight, 480),
+        courts: baseCourts,
+      }
+    })
+    setActiveEditCourtId(courtId)
+  }
+
+  const handleResetLayout = async () => {
+    if (!onSaveLayout) return
+    setIsSavingLayout(true)
+    try {
+      const res = await onSaveLayout(null)
+      if (res.success) {
+        dragStateRef.current = null
+        setDraggingCourtId(null)
+        setActiveEditCourtId(null)
+        setDraftLayout(null)
+        setIsEditingLayout(false)
+      }
+    } finally {
+      setIsSavingLayout(false)
+    }
+  }
+
+  const handleSaveEdit = async () => {
+    if (!onSaveLayout || !draftLayout) return
+    setIsSavingLayout(true)
+    try {
+      const res = await onSaveLayout(draftLayout)
+      if (res.success) {
+        dragStateRef.current = null
+        setDraggingCourtId(null)
+        setActiveEditCourtId(null)
+        setDraftLayout(null)
+        setIsEditingLayout(false)
+      }
+    } finally {
+      setIsSavingLayout(false)
+    }
+  }
+
+  const handleCourtPointerDown = (e: React.PointerEvent<SVGGElement>, box: AerialCourtBox) => {
+    if (!isEditingLayout) return
+    e.preventDefault()
+    e.stopPropagation()
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId)
+    } catch {
+      // Ignore environments without pointer capture support
+    }
+    const svgPt = convertClientToSvgPoint(e.clientX, e.clientY)
+    dragStateRef.current = {
+      courtId: box.court.id,
+      pointerId: e.pointerId,
+      offsetX: svgPt.x - box.x,
+      offsetY: svgPt.y - box.y,
+      w: box.w,
+      h: box.h,
+    }
+    setActiveEditCourtId(box.court.id)
+    setDraggingCourtId(box.court.id)
+  }
+
+  const handleCourtPointerMove = (e: React.PointerEvent<SVGGElement>) => {
+    const drag = dragStateRef.current
+    if (!isEditingLayout || !drag || drag.pointerId !== e.pointerId) return
+    e.preventDefault()
+    const svgPt = convertClientToSvgPoint(e.clientX, e.clientY)
+    const clamped = clampCourtPosition(
+      svgPt.x - drag.offsetX,
+      svgPt.y - drag.offsetY,
+      drag.w,
+      drag.h,
+      blueprint.viewBoxWidth,
+      blueprint.viewBoxHeight,
+      8
+    )
+
+    setDraftLayout((prev) => {
+      const prevCourts = prev?.courts || {}
+      const existing = prevCourts[drag.courtId]
+      if (existing && existing.x === clamped.x && existing.y === clamped.y) {
+        return prev
+      }
+      return {
+        viewBoxWidth: prev?.viewBoxWidth || blueprint.viewBoxWidth,
+        viewBoxHeight: prev?.viewBoxHeight || blueprint.viewBoxHeight,
+        courts: {
+          ...prevCourts,
+          [drag.courtId]: {
+            x: clamped.x,
+            y: clamped.y,
+            rotated: Boolean(existing?.rotated),
+          },
+        },
+      }
+    })
+  }
+
+  const handleCourtPointerUp = (e: React.PointerEvent<SVGGElement>) => {
+    const drag = dragStateRef.current
+    if (!drag || drag.pointerId !== e.pointerId) return
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    } catch {
+      // Ignore release errors
+    }
+    dragStateRef.current = null
+    setDraggingCourtId(null)
+  }
 
   const selectedBox = useMemo(
-    () => (selectedCourtId ? blueprint.boxes.find((b) => b.court.id === selectedCourtId) || null : null),
-    [blueprint.boxes, selectedCourtId]
+    () => (selectedCourtId && !isEditingLayout ? blueprint.boxes.find((b) => b.court.id === selectedCourtId) || null : null),
+    [blueprint.boxes, selectedCourtId, isEditingLayout]
   )
 
   const hoveredBox = useMemo(
-    () => (hoveredCourtId ? blueprint.boxes.find((b) => b.court.id === hoveredCourtId) || null : null),
-    [blueprint.boxes, hoveredCourtId]
+    () => (hoveredCourtId && !isEditingLayout ? blueprint.boxes.find((b) => b.court.id === hoveredCourtId) || null : null),
+    [blueprint.boxes, hoveredCourtId, isEditingLayout]
   )
 
   const zoomTransform = useMemo(() => {
-    if (!selectedBox) return { scale: 1, translateXPct: 0, translateYPct: 0 }
+    if (!selectedBox || isEditingLayout) return { scale: 1, translateXPct: 0, translateYPct: 0 }
     return computeZoomTransform(
       selectedBox,
       blueprint.viewBoxWidth,
       blueprint.viewBoxHeight,
       isMobileViewport
     )
-  }, [selectedBox, blueprint.viewBoxWidth, blueprint.viewBoxHeight, isMobileViewport])
+  }, [selectedBox, isEditingLayout, blueprint.viewBoxWidth, blueprint.viewBoxHeight, isMobileViewport])
+
+  const orderedBoxes = useMemo(() => {
+    if (!isEditingLayout || !activeEditCourtId) return blueprint.boxes
+    const others = blueprint.boxes.filter((b) => b.court.id !== activeEditCourtId)
+    const active = blueprint.boxes.find((b) => b.court.id === activeEditCourtId)
+    return active ? [...others, active] : blueprint.boxes
+  }, [blueprint.boxes, isEditingLayout, activeEditCourtId])
 
   const occupiedCount = courts.filter((c) => courtStates[c.id]?.isOccupied).length
   const freeCount = Math.max(0, courts.length - occupiedCount)
@@ -340,7 +597,7 @@ export function AerialComplexMap({
             </span>
           </div>
 
-          {selectedCourtId && (
+          {!isEditingLayout && selectedCourtId && (
             <button
               type="button"
               onClick={() => onSelectCourt(null)}
@@ -350,8 +607,73 @@ export function AerialComplexMap({
               <span>Ver complejo</span>
             </button>
           )}
+
+          {canShowEditButton && !isEditingLayout && (
+            <button
+              type="button"
+              onClick={handleEnterEditMode}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-200 hover:text-white text-[11px] font-bold border border-slate-700 transition-colors cursor-pointer"
+            >
+              <Move className="w-3.5 h-3.5 text-lime-400" />
+              <span>Editar vista</span>
+            </button>
+          )}
         </div>
       </div>
+
+      {/* Barra de Edición de Distribución Real */}
+      {isEditingLayout && (
+        <div className="px-3.5 sm:px-4 py-2.5 border-b border-lime-400/25 bg-slate-900/95 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-[11px] text-lime-200 min-w-0">
+            <Move className="w-3.5 h-3.5 text-lime-400 shrink-0" />
+            <span className="truncate font-semibold">
+              Mantené apretada una cancha y arrastrala dentro del cuadro
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              disabled={!activeEditCourtId || isSavingLayout}
+              onClick={() => activeEditCourtId && handleRotateCourt(activeEditCourtId)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-white text-[11px] font-bold border border-slate-700 cursor-pointer transition-colors"
+            >
+              <RotateCw className="w-3.5 h-3.5 text-sky-400" />
+              <span>Rotar 90°</span>
+            </button>
+            <button
+              type="button"
+              disabled={isSavingLayout}
+              onClick={() => void handleResetLayout()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-950 hover:bg-slate-800 disabled:opacity-40 text-slate-300 hover:text-white text-[11px] font-bold border border-slate-700 cursor-pointer transition-colors"
+            >
+              <RotateCcw className="w-3.5 h-3.5 text-slate-400" />
+              <span>Restablecer</span>
+            </button>
+            <button
+              type="button"
+              disabled={isSavingLayout}
+              onClick={handleCancelEdit}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-950 hover:bg-rose-950/70 disabled:opacity-40 text-slate-300 hover:text-rose-200 text-[11px] font-bold border border-slate-700 cursor-pointer transition-colors"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>Cancelar</span>
+            </button>
+            <button
+              type="button"
+              disabled={isSavingLayout}
+              onClick={() => void handleSaveEdit()}
+              className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 text-[11px] font-black cursor-pointer transition-colors"
+            >
+              {isSavingLayout ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Check className="w-3.5 h-3.5" />
+              )}
+              <span>{isSavingLayout ? 'Guardando...' : 'Guardar vista'}</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Lienzo SVG Cenital con Cámara de Zoom */}
       <div className="relative w-full overflow-hidden bg-[radial-gradient(circle_at_50%_40%,#0f1c2e_0%,#060a12_100%)]">
@@ -360,12 +682,13 @@ export function AerialComplexMap({
           style={{
             transform: `scale(${zoomTransform.scale}) translate(${zoomTransform.translateXPct}%, ${zoomTransform.translateYPct}%)`,
             transformOrigin: 'center center',
-            transition: 'transform 520ms cubic-bezier(0.22, 1, 0.36, 1)',
+            transition: isEditingLayout ? 'none' : 'transform 520ms cubic-bezier(0.22, 1, 0.36, 1)',
           }}
         >
           <svg
+            ref={svgRef}
             viewBox={`0 0 ${blueprint.viewBoxWidth} ${blueprint.viewBoxHeight}`}
-            className="w-full h-auto block max-h-[420px] sm:max-h-[480px]"
+            className={`w-full h-auto block max-h-[420px] sm:max-h-[480px] ${isEditingLayout ? 'touch-none' : ''}`}
             role="img"
             aria-label="Mapa interactivo de canchas del club"
           >
@@ -380,6 +703,9 @@ export function AerialComplexMap({
                 <stop offset="70%" stopColor="rgba(16, 185, 129, 0.16)" />
                 <stop offset="100%" stopColor="rgba(0, 0, 0, 0)" />
               </radialGradient>
+              <pattern id="aerial-edit-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+                <circle cx="1" cy="1" r="1" fill="rgba(148, 163, 184, 0.22)" />
+              </pattern>
             </defs>
 
             {/* Walkways subtle architectural grid background */}
@@ -388,18 +714,20 @@ export function AerialComplexMap({
               y={0}
               width={blueprint.viewBoxWidth}
               height={blueprint.viewBoxHeight}
-              fill="transparent"
+              fill={isEditingLayout ? 'url(#aerial-edit-grid)' : 'transparent'}
             />
 
-            {blueprint.boxes.map((box) => {
+            {orderedBoxes.map((box) => {
               const st = courtStates[box.court.id] || {
                 isOccupied: false,
                 statusText: 'Libre hoy',
               }
-              const isSelected = selectedCourtId === box.court.id
-              const isHovered = hoveredCourtId === box.court.id
-              const isLit = st.isOccupied || isSelected || isHovered
-              const shouldDimOther = Boolean(selectedCourtId && !isSelected)
+              const isActiveEdit = isEditingLayout && activeEditCourtId === box.court.id
+              const isDraggingThis = isEditingLayout && draggingCourtId === box.court.id
+              const isSelected = !isEditingLayout && selectedCourtId === box.court.id
+              const isHovered = !isEditingLayout && hoveredCourtId === box.court.id
+              const isLit = isEditingLayout || st.isOccupied || isSelected || isHovered
+              const shouldDimOther = !isEditingLayout && Boolean(selectedCourtId && !isSelected)
 
               const shortLabel = box.court.name.length > 14
                 ? `${box.court.name.slice(0, 12)}…`
@@ -410,14 +738,34 @@ export function AerialComplexMap({
               return (
                 <g
                   key={box.court.id}
-                  onClick={() => onSelectCourt(isSelected ? null : box.court.id)}
-                  onMouseEnter={() => setHoveredCourtId(box.court.id)}
-                  onMouseLeave={() => setHoveredCourtId((prev) => (prev === box.court.id ? null : prev))}
-                  className="cursor-pointer transition-opacity duration-300"
-                  style={{ opacity: shouldDimOther ? 0.32 : 1 }}
+                  onClick={() => {
+                    if (isEditingLayout) {
+                      setActiveEditCourtId(box.court.id)
+                      return
+                    }
+                    onSelectCourt(isSelected ? null : box.court.id)
+                  }}
+                  onPointerDown={(e) => handleCourtPointerDown(e, box)}
+                  onPointerMove={handleCourtPointerMove}
+                  onPointerUp={handleCourtPointerUp}
+                  onPointerCancel={handleCourtPointerUp}
+                  onMouseEnter={() => {
+                    if (!isEditingLayout) setHoveredCourtId(box.court.id)
+                  }}
+                  onMouseLeave={() => {
+                    if (!isEditingLayout) setHoveredCourtId((prev) => (prev === box.court.id ? null : prev))
+                  }}
+                  className={
+                    isEditingLayout
+                      ? isDraggingThis
+                        ? 'cursor-grabbing'
+                        : 'cursor-grab'
+                      : 'cursor-pointer transition-opacity duration-300'
+                  }
+                  style={{ opacity: shouldDimOther ? 0.32 : isDraggingThis ? 0.94 : 1 }}
                 >
                   {/* Floodlight halo when lit */}
-                  {isLit && (
+                  {isLit && !isEditingLayout && (
                     <rect
                       x={box.x - 16}
                       y={box.y - 16}
@@ -445,7 +793,7 @@ export function AerialComplexMap({
                       cy={ly}
                       r={isLit ? 4 : 2.5}
                       fill={
-                        isSelected
+                        isSelected || isActiveEdit
                           ? '#34d399'
                           : st.isOccupied
                           ? '#facc15'
@@ -456,8 +804,8 @@ export function AerialComplexMap({
                     />
                   ))}
 
-                  {/* Selection / Hover Neon Perimeter */}
-                  {(isSelected || isHovered) && (
+                  {/* Selection / Hover / Edit Neon Perimeter */}
+                  {(isSelected || isHovered || isActiveEdit || isEditingLayout) && (
                     <rect
                       x={box.x - 2}
                       y={box.y - 2}
@@ -465,10 +813,51 @@ export function AerialComplexMap({
                       height={box.h + 4}
                       rx={13}
                       fill="none"
-                      stroke={isSelected ? '#34d399' : '#bef264'}
-                      strokeWidth={isSelected ? 3 : 2.2}
+                      stroke={
+                        isDraggingThis
+                          ? '#bef264'
+                          : isSelected || isActiveEdit
+                          ? '#34d399'
+                          : isEditingLayout
+                          ? 'rgba(163, 230, 53, 0.45)'
+                          : '#bef264'
+                      }
+                      strokeDasharray={isEditingLayout && !isActiveEdit ? '5 4' : undefined}
+                      strokeWidth={isSelected || isDraggingThis ? 3 : isActiveEdit ? 2.5 : 1.5}
                       className="pointer-events-none"
                     />
+                  )}
+
+                  {/* Botón rápido táctil de rotación 90° en esquina de la cancha activa */}
+                  {isActiveEdit && (
+                    <g
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        handleRotateCourt(box.court.id)
+                      }}
+                      className="cursor-pointer"
+                    >
+                      <circle
+                        cx={box.x + box.w - 2}
+                        cy={box.y + 2}
+                        r={12}
+                        fill="#0f172a"
+                        stroke="#38bdf8"
+                        strokeWidth={1.6}
+                      />
+                      <g
+                        transform={`translate(${box.x + box.w - 8}, ${box.y - 4}) scale(0.5)`}
+                        stroke="#38bdf8"
+                        strokeWidth={2.5}
+                        fill="none"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
+                        <path d="M21 3v5h-5" />
+                      </g>
+                    </g>
                   )}
 
                   {/* Center Frosted Glass Badge */}
@@ -481,7 +870,9 @@ export function AerialComplexMap({
                       rx={10}
                       fill="rgba(7, 11, 20, 0.86)"
                       stroke={
-                        isSelected
+                        isDraggingThis
+                          ? 'rgba(190, 242, 100, 0.9)'
+                          : isSelected || isActiveEdit
                           ? 'rgba(52, 211, 153, 0.8)'
                           : st.isOccupied
                           ? 'rgba(250, 204, 21, 0.6)'
@@ -503,11 +894,17 @@ export function AerialComplexMap({
                       x={box.cx}
                       y={box.cy + 12}
                       textAnchor="middle"
-                      fill={st.isOccupied ? '#fde047' : '#34d399'}
+                      fill={isEditingLayout ? '#bef264' : st.isOccupied ? '#fde047' : '#34d399'}
                       fontSize={9}
                       fontWeight={700}
                     >
-                      {st.isOccupied ? '● En juego' : '● Libre'}
+                      {isEditingLayout
+                        ? isDraggingThis
+                          ? 'Moviendo…'
+                          : 'Arrastrar'
+                        : st.isOccupied
+                        ? '● En juego'
+                        : '● Libre'}
                     </text>
                   </g>
                 </g>

@@ -23,6 +23,7 @@ import { RainProtocolModal } from './rain-protocol-modal'
 import { ClubScheduleModal } from './club-schedule-modal'
 import { EmptyCourtsState } from './empty-courts-state'
 import { LiveComplexPanel } from './live-complex-panel'
+import type { AerialComplexLayout } from '@/lib/aerial-map-utils'
 import { MobileHorizontalGrid } from './mobile-horizontal-grid'
 import { useCalendarShortcuts } from './use-calendar-shortcuts'
 import { CalendarHeaderToolbar } from './calendar-header-toolbar'
@@ -588,6 +589,7 @@ interface CalendarGridProps {
   initialVenueId?: string
   initialSchedule?: ClubScheduleConfig
   priceRules?: QuickBookingPriceRule[]
+  initialAerialLayout?: AerialComplexLayout | null
   onRefresh?: () => void
 }
 
@@ -598,6 +600,7 @@ export function CalendarGrid({
   initialDate = getArgentinaTodayIso(),
   initialSchedule,
   priceRules,
+  initialAerialLayout = null,
   onRefresh,
 }: CalendarGridProps) {
   const router = useRouter()
@@ -1539,6 +1542,7 @@ export function CalendarGrid({
             setQuickBookSlot({ courtId, time })
             setIsQuickBookOpen(true)
           }}
+          initialAerialLayout={initialAerialLayout}
         />
       ) : (
         <>

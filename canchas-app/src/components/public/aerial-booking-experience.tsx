@@ -312,6 +312,7 @@ export function AerialBookingExperience({
             activeTimeFilter={activeTimeFilter}
             onChangeTimeFilter={setActiveTimeFilter}
             mode="PUBLIC"
+            customLayout={club.aerialLayout || null}
             headline={
               activeTimeFilter === 'Ahora'
                 ? `Prendé tu cancha en ${club.name}`

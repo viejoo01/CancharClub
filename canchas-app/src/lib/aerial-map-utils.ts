@@ -103,6 +103,18 @@ export type AerialVisualKind =
   | 'TENIS'
   | 'BASQUET'
 
+export interface AerialCourtLayoutEntry {
+  x: number
+  y: number
+  rotated?: boolean
+}
+
+export interface AerialComplexLayout {
+  viewBoxWidth?: number
+  viewBoxHeight?: number
+  courts: Record<string, AerialCourtLayoutEntry>
+}
+
 export interface AerialCourtBox {
   court: AerialCourtInput
   x: number
@@ -112,12 +124,75 @@ export interface AerialCourtBox {
   cx: number
   cy: number
   visualKind: AerialVisualKind
+  rotated?: boolean
 }
 
 export interface ComplexBlueprint {
   viewBoxWidth: number
   viewBoxHeight: number
   boxes: AerialCourtBox[]
+}
+
+/**
+ * Validates and normalizes a persisted custom aerial layout JSON object.
+ * Returns null if invalid or empty.
+ */
+export function parseAerialComplexLayout(raw: unknown): AerialComplexLayout | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  if (!obj.courts || typeof obj.courts !== 'object' || Array.isArray(obj.courts)) return null
+
+  const cleanCourts: Record<string, AerialCourtLayoutEntry> = {}
+  for (const [courtId, entryRaw] of Object.entries(obj.courts as Record<string, unknown>)) {
+    const cleanId = courtId.trim()
+    if (!cleanId || !entryRaw || typeof entryRaw !== 'object' || Array.isArray(entryRaw)) continue
+    const entry = entryRaw as Record<string, unknown>
+    const x = Number(entry.x)
+    const y = Number(entry.y)
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue
+    cleanCourts[cleanId] = {
+      x: Math.round(x),
+      y: Math.round(y),
+      rotated: Boolean(entry.rotated),
+    }
+  }
+
+  if (Object.keys(cleanCourts).length === 0) return null
+
+  const rawW = Number(obj.viewBoxWidth)
+  const rawH = Number(obj.viewBoxHeight)
+  const viewBoxWidth = Number.isFinite(rawW) && rawW >= 400 && rawW <= 2400 ? Math.round(rawW) : undefined
+  const viewBoxHeight = Number.isFinite(rawH) && rawH >= 400 && rawH <= 2400 ? Math.round(rawH) : undefined
+
+  return {
+    ...(viewBoxWidth ? { viewBoxWidth } : {}),
+    ...(viewBoxHeight ? { viewBoxHeight } : {}),
+    courts: cleanCourts,
+  }
+}
+
+/**
+ * Snaps a court position to an architectural grid and clamps it strictly inside the canvas.
+ */
+export function clampCourtPosition(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  viewBoxWidth: number,
+  viewBoxHeight: number,
+  snapGrid = 8
+): { x: number; y: number } {
+  const margin = 14
+  const snappedX = snapGrid > 1 ? Math.round(x / snapGrid) * snapGrid : Math.round(x)
+  const snappedY = snapGrid > 1 ? Math.round(y / snapGrid) * snapGrid : Math.round(y)
+  const maxX = Math.max(margin, Math.round(viewBoxWidth - w - margin))
+  const maxY = Math.max(margin, Math.round(viewBoxHeight - h - margin))
+
+  return {
+    x: Math.max(margin, Math.min(maxX, snappedX)),
+    y: Math.max(margin, Math.min(maxY, snappedY)),
+  }
 }
 
 export function detectAerialVisualKind(court: AerialCourtInput): AerialVisualKind {
@@ -177,7 +252,10 @@ function getCourtBaseDimensions(kind: AerialVisualKind): { w: number; h: number 
  * Arranges 1..N courts deterministically in a balanced architectural blueprint
  * with realistic proportions and walkways.
  */
-export function computeComplexBlueprint(courts: AerialCourtInput[]): ComplexBlueprint {
+export function computeComplexBlueprint(
+  courts: AerialCourtInput[],
+  customLayout?: AerialComplexLayout | null
+): ComplexBlueprint {
   const active = courts.filter((c) => c.isActive !== false)
   if (active.length === 0) {
     return { viewBoxWidth: 800, viewBoxHeight: 440, boxes: [] }
@@ -204,21 +282,21 @@ export function computeComplexBlueprint(courts: AerialCourtInput[]): ComplexBlue
     (r) => r.reduce((sum, item) => sum + item.w, 0) + Math.max(0, r.length - 1) * gapX
   )
   const contentWidth = Math.max(...rowWidths)
-  const viewBoxWidth = Math.max(640, contentWidth + paddingX * 2)
+  const defaultViewBoxWidth = Math.max(640, contentWidth + paddingX * 2)
 
   let currentY = paddingY
-  const boxes: AerialCourtBox[] = []
+  const defaultBoxes: AerialCourtBox[] = []
 
   for (const row of rows) {
     const rowW = row.reduce((sum, item) => sum + item.w, 0) + Math.max(0, row.length - 1) * gapX
     const rowMaxH = Math.max(...row.map((item) => item.h))
-    let currentX = (viewBoxWidth - rowW) / 2
+    let currentX = (defaultViewBoxWidth - rowW) / 2
 
     for (const item of row) {
       const yOffset = (rowMaxH - item.h) / 2
       const x = Math.round(currentX)
       const y = Math.round(currentY + yOffset)
-      boxes.push({
+      defaultBoxes.push({
         court: item.court,
         x,
         y,
@@ -227,6 +305,7 @@ export function computeComplexBlueprint(courts: AerialCourtInput[]): ComplexBlue
         cx: x + item.w / 2,
         cy: y + item.h / 2,
         visualKind: item.kind,
+        rotated: false,
       })
       currentX += item.w + gapX
     }
@@ -234,7 +313,37 @@ export function computeComplexBlueprint(courts: AerialCourtInput[]): ComplexBlue
     currentY += rowMaxH + gapY
   }
 
-  const viewBoxHeight = Math.max(360, currentY - gapY + paddingY)
+  const defaultViewBoxHeight = Math.max(360, currentY - gapY + paddingY)
+
+  if (!customLayout || !customLayout.courts || Object.keys(customLayout.courts).length === 0) {
+    return { viewBoxWidth: defaultViewBoxWidth, viewBoxHeight: defaultViewBoxHeight, boxes: defaultBoxes }
+  }
+
+  const viewBoxWidth = Math.max(defaultViewBoxWidth, customLayout.viewBoxWidth || 0)
+  const viewBoxHeight = Math.max(defaultViewBoxHeight, customLayout.viewBoxHeight || 0)
+
+  const boxes = defaultBoxes.map((box) => {
+    const saved = customLayout.courts[box.court.id]
+    if (!saved) {
+      return box
+    }
+    const isRotated = Boolean(saved.rotated)
+    const baseDims = getCourtBaseDimensions(box.visualKind)
+    const w = isRotated ? baseDims.h : baseDims.w
+    const h = isRotated ? baseDims.w : baseDims.h
+    const clamped = clampCourtPosition(saved.x, saved.y, w, h, viewBoxWidth, viewBoxHeight, 1)
+    return {
+      ...box,
+      x: clamped.x,
+      y: clamped.y,
+      w,
+      h,
+      cx: clamped.x + w / 2,
+      cy: clamped.y + h / 2,
+      rotated: isRotated,
+    }
+  })
+
   return { viewBoxWidth, viewBoxHeight, boxes }
 }
 

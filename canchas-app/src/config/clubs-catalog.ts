@@ -5,7 +5,7 @@
 
 import { DEFAULT_CLUB_SCHEDULE, type ClubScheduleConfig } from '@/lib/time-slots'
 import { getArgentinaTodayIso, parseArgentinaDate } from '@/lib/utils'
-import type { ClubExtraItem } from '@/lib/aerial-map-utils'
+import type { ClubExtraItem, AerialComplexLayout } from '@/lib/aerial-map-utils'
 
 export type SportCategory = 'PADEL' | 'FUTBOL' | 'TENIS' | 'BASQUET'
 
@@ -370,6 +370,7 @@ export interface ClubData {
   isHighlightActive?: boolean
   socialLinks?: ClubSocialLinks
   extras?: ClubExtraItem[]
+  aerialLayout?: AerialComplexLayout | null
   dynamicPricing?: {
     enable_last_minute?: boolean
     last_minute_discount_pct?: number

@@ -7,6 +7,8 @@ import {
   computeCourtLiveStatusAtTime,
   getDefaultPlayersCount,
   validateSelectedExtras,
+  parseAerialComplexLayout,
+  clampCourtPosition,
   type ClubExtraItem,
 } from '@/lib/aerial-map-utils'
 
@@ -143,5 +145,82 @@ describe('Aerial Complex Blueprint, Zoom, Extras & Owner Control Tower (Phases 1
     // Policy check: no automatic player refund promises on cancellation
     expect(checkoutSrc.toLowerCase()).not.toContain('devolvemos la seña')
     expect(confirmedSrc.toLowerCase()).not.toContain('devolvemos la seña')
+  })
+
+  it('validates custom aerial layouts, snaps/clamps dragged positions, and rotates courts cleanly', () => {
+    expect(parseAerialComplexLayout(null)).toBeNull()
+    expect(parseAerialComplexLayout({ courts: { c1: { x: 'bad', y: 10 } } })).toBeNull()
+
+    const parsed = parseAerialComplexLayout({
+      viewBoxWidth: 900,
+      viewBoxHeight: 600,
+      courts: {
+        c1: { x: 123.6, y: 80.2, rotated: true },
+        c2: { x: Number.NaN, y: 40 },
+        '   ': { x: 10, y: 10 },
+      },
+    })
+    expect(parsed).toEqual({
+      viewBoxWidth: 900,
+      viewBoxHeight: 600,
+      courts: { c1: { x: 124, y: 80, rotated: true } },
+    })
+
+    const clampedLow = clampCourtPosition(-50, -30, 185, 120, 800, 500, 8)
+    expect(clampedLow).toEqual({ x: 14, y: 14 })
+
+    const clampedHigh = clampCourtPosition(900, 700, 185, 120, 800, 500, 8)
+    expect(clampedHigh).toEqual({ x: 800 - 185 - 14, y: 500 - 120 - 14 })
+
+    const snapped = clampCourtPosition(103, 97, 135, 215, 800, 500, 8)
+    expect(snapped).toEqual({ x: 104, y: 96 })
+
+    const bp = computeComplexBlueprint(
+      [
+        { id: 'c1', name: 'Cancha Padel 1', sport: 'PADEL' },
+        { id: 'c2', name: 'Cancha Futbol 5', sport: 'FUTBOL5' },
+      ],
+      {
+        viewBoxWidth: 900,
+        viewBoxHeight: 600,
+        courts: { c1: { x: 200, y: 120, rotated: true } },
+      }
+    )
+
+    expect(bp.viewBoxWidth).toBe(900)
+    expect(bp.viewBoxHeight).toBe(600)
+
+    const padelBox = bp.boxes.find((b) => b.court.id === 'c1')
+    expect(padelBox?.rotated).toBe(true)
+    expect(padelBox?.x).toBe(200)
+    expect(padelBox?.y).toBe(120)
+    // Rotated Padel Double swaps base dimensions (135x215 -> 215x135)
+    expect(padelBox?.w).toBe(215)
+    expect(padelBox?.h).toBe(135)
+    expect(padelBox?.cx).toBe(200 + 215 / 2)
+    expect(padelBox?.cy).toBe(120 + 135 / 2)
+
+    const futbolBox = bp.boxes.find((b) => b.court.id === 'c2')
+    expect(futbolBox?.rotated).toBe(false)
+    expect(futbolBox?.w).toBe(185)
+    expect(futbolBox?.h).toBe(120)
+  })
+
+  it('wires drag-and-drop aerial layout editor across owner control tower, server action, and public portal', () => {
+    const mapSrc = readRepoFile('src/components/shared/aerial-complex-map.tsx')
+    const panelSrc = readRepoFile('src/components/dashboard/live-complex-panel.tsx')
+    const publicExpSrc = readRepoFile('src/components/public/aerial-booking-experience.tsx')
+    const clubActionsSrc = readRepoFile('src/actions/club.actions.ts')
+
+    expect(mapSrc).toContain('Editar vista')
+    expect(mapSrc).toContain('onPointerDown')
+    expect(mapSrc).toContain('touch-none')
+    expect(mapSrc).toContain('handleRotateCourt')
+    expect(panelSrc).toContain('saveClubAerialLayout')
+    expect(panelSrc).toContain('canEditLayout={isOwner}')
+    expect(panelSrc).toContain('customLayout={customLayout}')
+    expect(publicExpSrc).toContain('customLayout={club.aerialLayout || null}')
+    expect(clubActionsSrc).toContain('export async function saveClubAerialLayout')
+    expect(clubActionsSrc).toContain('assertTenantAdmin')
   })
 })

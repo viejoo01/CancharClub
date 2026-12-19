@@ -27,7 +27,11 @@ import { getVenueBookings } from '@/config/venues-data'
 import { getMaxCourtsAllowedForPlan, COURT_LIMIT_EXCEEDED_MESSAGE, type SaaSPlanId } from '@/config/saas-plans'
 import { syncPreapprovalAmountIfNeeded } from '@/lib/billing/saas-billing-internal.server'
 import { advanceWaitlistCascade } from '@/lib/waitlist-internal.server'
-import type { ClubExtraItem } from '@/lib/aerial-map-utils'
+import {
+  parseAerialComplexLayout,
+  type ClubExtraItem,
+  type AerialComplexLayout,
+} from '@/lib/aerial-map-utils'
 
 // ─── NORMALIZADORES DE ENUMS POSTGRESQL ───────────────────────────────────────
 
@@ -2394,6 +2398,7 @@ export async function getClubPublicData(slug: string): Promise<ClubData> {
     let locationReference = ''
     let dynamicPricing: import('@/config/clubs-catalog').ClubData['dynamicPricing'] = undefined
     let clubExtras: ClubExtraItem[] = []
+    let aerialLayout: AerialComplexLayout | null = null
 
     if (tenant.description) {
       try {
@@ -2401,6 +2406,7 @@ export async function getClubPublicData(slug: string): Promise<ClubData> {
         if (Array.isArray(parsed.club_extras)) {
           clubExtras = (parsed.club_extras as ClubExtraItem[]).filter((e) => e && e.isActive !== false && Number(e.priceArs) > 0)
         }
+        aerialLayout = parseAerialComplexLayout(parsed.aerial_layout)
         if (parsed.dynamic_pricing) {
           dynamicPricing = parsed.dynamic_pricing
         }
@@ -2496,6 +2502,7 @@ export async function getClubPublicData(slug: string): Promise<ClubData> {
       isHighlightActive,
       socialLinks,
       extras: clubExtras,
+      aerialLayout: aerialLayout || undefined,
       dynamicPricing,
     }
   } catch (err) {
@@ -3187,6 +3194,114 @@ export async function getClubAnalytics(tenantId: string | null | undefined): Pro
   } catch (err) {
     console.error('[getClubAnalytics] Error:', err)
     return defaultEmpty
+  }
+}
+
+/**
+ * Persiste la distribución personalizada del plano aéreo del complejo (posiciones y rotación 90°)
+ * dentro de tenants.description.aerial_layout, preservando el resto de metadatos del club.
+ * Solo accesible por el administrador del club (TENANT_ADMIN) o SUPERADMIN.
+ */
+export async function saveClubAerialLayout(
+  tenantId: string,
+  layout: AerialComplexLayout | null
+): Promise<{ success: boolean; layout?: AerialComplexLayout | null; error?: string }> {
+  try {
+    const effectiveTenantId = await resolveEffectiveTenantId(tenantId)
+    if (!effectiveTenantId) {
+      return { success: false, error: 'No se pudo identificar el club.' }
+    }
+
+    const auth = await assertTenantAdmin(effectiveTenantId)
+    if (!auth.authorized) {
+      return { success: false, error: auth.error || 'Solo el administrador del club puede editar la vista de las canchas.' }
+    }
+
+    const supabase = await createServiceClient()
+
+    const [{ data: tenantRow, error: tenantErr }, { data: courtRows }] = await Promise.all([
+      supabase
+        .from('tenants')
+        .select('id, slug, description')
+        .eq('id', effectiveTenantId)
+        .maybeSingle(),
+      supabase
+        .from('courts')
+        .select('id')
+        .eq('tenant_id', effectiveTenantId),
+    ])
+
+    if (tenantErr || !tenantRow) {
+      return { success: false, error: 'No se encontró el club en la base de datos.' }
+    }
+
+    let currentMeta: Record<string, unknown> = {}
+    if (tenantRow.description) {
+      try {
+        const parsed = JSON.parse(tenantRow.description)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          currentMeta = parsed as Record<string, unknown>
+        }
+      } catch {
+        currentMeta = {}
+      }
+    }
+
+    let sanitizedLayout: AerialComplexLayout | null = null
+    if (layout !== null) {
+      const parsedLayout = parseAerialComplexLayout(layout)
+      if (!parsedLayout) {
+        return { success: false, error: 'La distribución de canchas enviada no es válida.' }
+      }
+
+      const validCourtIds = new Set((courtRows || []).map((c: { id: string }) => c.id))
+      const filteredCourts: AerialComplexLayout['courts'] = {}
+      for (const [courtId, entry] of Object.entries(parsedLayout.courts)) {
+        if (validCourtIds.has(courtId)) {
+          filteredCourts[courtId] = entry
+        }
+      }
+
+      if (Object.keys(filteredCourts).length === 0) {
+        return { success: false, error: 'Ninguna de las canchas enviadas pertenece a este club.' }
+      }
+
+      sanitizedLayout = {
+        ...(parsedLayout.viewBoxWidth ? { viewBoxWidth: parsedLayout.viewBoxWidth } : {}),
+        ...(parsedLayout.viewBoxHeight ? { viewBoxHeight: parsedLayout.viewBoxHeight } : {}),
+        courts: filteredCourts,
+      }
+    }
+
+    const nextMeta: Record<string, unknown> = { ...currentMeta }
+    if (sanitizedLayout) {
+      nextMeta.aerial_layout = sanitizedLayout
+    } else {
+      delete nextMeta.aerial_layout
+    }
+
+    const { error: updateErr } = await supabase
+      .from('tenants')
+      .update({
+        description: JSON.stringify(nextMeta),
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', effectiveTenantId)
+
+    if (updateErr) {
+      console.error('[saveClubAerialLayout] Error updating tenant description:', updateErr.message)
+      return { success: false, error: updateErr.message }
+    }
+
+    revalidatePath('/dashboard')
+    if (tenantRow.slug) {
+      revalidatePath(`/club/${tenantRow.slug}`)
+    }
+
+    return { success: true, layout: sanitizedLayout }
+  } catch (err) {
+    console.error('[saveClubAerialLayout] Unexpected error:', err)
+    return { success: false, error: 'Error inesperado al guardar la vista de las canchas.' }
   }
 }
 
